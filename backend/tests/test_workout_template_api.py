@@ -4,6 +4,7 @@ import pytest
 import pytest_asyncio
 from app.db.models import (
     Exercise,
+    ExerciseMuscleGroup,
     MuscleGroup,
     WorkoutTemplate,
     WorkoutTemplateExercise,
@@ -52,10 +53,11 @@ async def headers(api_client: AsyncClient) -> dict[str, str]:
 
 @pytest_asyncio.fixture
 async def payload(db_session: AsyncSession) -> dict:
+    chest = MuscleGroup(code="chest", names={"en": "Chest"}, sort_order=0)
     exercise = Exercise(
         code="bench",
         names={"en": "Bench"},
-        muscle_groups=[MuscleGroup(code="chest", names={"en": "Chest"})],
+        muscle_targets=[ExerciseMuscleGroup(muscle_group=chest, role="primary")],
     )
     db_session.add(exercise)
     await db_session.commit()
@@ -92,7 +94,9 @@ async def test_template_crud(
     body = created.json()
     assert body["name"] == "Push day"
     assert [item["position"] for item in body["exercises"][0]["sets"]] == [0, 1]
-    assert body["exercises"][0]["exercise"]["muscle_groups"][0]["code"] == "chest"
+    target = body["exercises"][0]["exercise"]["muscle_targets"][0]
+    assert target["code"] == "chest"
+    assert target["role"] == "primary"
     assert body["exercises"][0]["sets"][1]["target_weight_kg"] == "42.50"
     path = f"/workout-templates/{body['id']}"
     fetched = await api_client.get(path, headers=headers)
@@ -176,7 +180,7 @@ async def test_other_users_template_is_hidden(
 
 
 @pytest.mark.parametrize("method", ["POST", "PATCH"])
-@pytest.mark.parametrize("target", ["foreign", "missing"])
+@pytest.mark.parametrize("target", ["foreign", "missing", "archived"])
 @pytest.mark.asyncio
 async def test_unavailable_exercise_is_422(
     api_client: AsyncClient, headers: dict, payload: dict, method: str, target: str
@@ -185,15 +189,24 @@ async def test_unavailable_exercise_is_422(
     assert created.status_code == 201
     before = created.json()
     bad_id = str(uuid4())
-    if target == "foreign":
-        other = await login(api_client, "other")
+    if target != "missing":
+        exercise_headers = (
+            await login(api_client, "other") if target == "foreign" else headers
+        )
         exercise = await api_client.post(
             "/exercises",
-            headers=other,
-            json={"name": "Private", "locale": "en", "muscle_group_codes": ["chest"]},
+            headers=exercise_headers,
+            json={
+                "name": "Private",
+                "locale": "en",
+                "muscle_targets": [{"code": "chest", "role": "primary"}],
+            },
         )
         assert exercise.status_code == 201, exercise.text
         bad_id = exercise.json()["id"]
+        if target == "archived":
+            archived = await api_client.delete(f"/exercises/{bad_id}", headers=headers)
+            assert archived.status_code == 204, archived.text
     payload["exercises"][0]["exercise_id"] = bad_id
     path = "/workout-templates" + (f"/{before['id']}" if method == "PATCH" else "")
     response = await api_client.request(method, path, headers=headers, json=payload)

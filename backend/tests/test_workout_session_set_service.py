@@ -44,7 +44,7 @@ async def recording(db_session: AsyncSession) -> tuple[UUID, UUID, UUID]:
         exercises=[
             WorkoutSessionExercise(
                 position=0,
-                exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
                 sets=[item],
             )
         ],

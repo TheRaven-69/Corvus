@@ -1,10 +1,11 @@
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
 from app.db.models import (
     Exercise,
+    ExerciseMuscleGroup,
     MuscleGroup,
     User,
     WorkoutSession,
@@ -12,6 +13,7 @@ from app.db.models import (
     WorkoutSessionSet,
 )
 from app.schemas.workout_session import WorkoutSessionExerciseCreate
+from app.services import exercise as exercise_service
 from app.services import workout_session as service
 from app.services.exceptions import (
     UnavailableExercisesError,
@@ -42,7 +44,14 @@ async def context(db_session: AsyncSession):
         Exercise(
             code="new",
             names={"en": "New"},
-            muscle_groups=[MuscleGroup(code="core", names={"en": "Core"})],
+            muscle_targets=[
+                ExerciseMuscleGroup(
+                    muscle_group=MuscleGroup(
+                        code="core", names={"en": "Core"}, sort_order=0
+                    ),
+                    role="primary",
+                )
+            ],
         ),
         Exercise(owner_user_id=users[0].id, names={"en": "Own"}),
         Exercise(owner_user_id=users[1].id, names={"en": "Private"}),
@@ -53,7 +62,7 @@ async def context(db_session: AsyncSession):
         position=2,
         exercise_id=catalog[0].id,
         notes="Old note",
-        exercise_snapshot={"names": {"en": "Old"}, "muscle_groups": []},
+        exercise_snapshot={"names": {"en": "Old"}, "muscle_targets": []},
         sets=[
             WorkoutSessionSet(
                 position=0,
@@ -65,7 +74,7 @@ async def context(db_session: AsyncSession):
         ],
     )
     foreign = WorkoutSessionExercise(
-        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []}
+        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []}
     )
     workout = WorkoutSession(user_id=users[0].id, name="Active", exercises=[exercise])
     db_session.add_all(
@@ -113,7 +122,17 @@ async def test_replace_exercise_resets_sets_preserves_identity_and_snapshot(
     assert item.exercise_id == c[kind] and item.notes is None
     expected = {
         "names": {"en": "New" if kind == "system" else "Own"},
-        "muscle_groups": ["core"] if kind == "system" else [],
+        "muscle_targets": [
+            {
+                "code": "core",
+                "names": {"en": "Core"},
+                "role": "primary",
+                "sort_order": 0,
+                "parent": None,
+            }
+        ]
+        if kind == "system"
+        else [],
     }
     assert item.exercise_snapshot == expected
     assert [s.position for s in item.sets] == [0, 1]
@@ -198,6 +217,34 @@ async def test_replace_exercise_rejects_invalid_operation_without_data_loss(
     assert saved.exercise_id == c["old"] and saved.notes == "Old note"
     old_set = await db_session.get(WorkoutSessionSet, c["old_set"])
     assert old_set.actual_reps == 6
+
+
+@pytest.mark.asyncio
+async def test_replace_rejects_archived_exercise_and_keeps_existing_sets(
+    db_session: AsyncSession, context: dict[str, UUID]
+) -> None:
+    await exercise_service.archive_custom_exercise(
+        db_session, user_id=context["owner"], exercise_id=context["custom"]
+    )
+
+    with pytest.raises(UnavailableExercisesError):
+        await service.replace_workout_session_exercise(
+            db_session,
+            user_id=context["owner"],
+            session_id=context["workout"],
+            exercise_id=context["exercise"],
+            data=payload(context["custom"]),
+        )
+
+    db_session.expunge_all()
+    saved = await service.get_workout_session(
+        db_session, user_id=context["owner"], session_id=context["workout"]
+    )
+    (item,) = saved.exercises
+    assert item.exercise_id == context["old"]
+    assert item.exercise_snapshot["names"] == {"en": "Old"}
+    (item_set,) = item.sets
+    assert item_set.id == context["old_set"] and item_set.actual_reps == 6
 
 
 @pytest.mark.asyncio

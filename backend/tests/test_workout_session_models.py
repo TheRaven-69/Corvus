@@ -29,7 +29,7 @@ async def test_session_exercises_persist_and_load_in_position_order(
         exercises=[
             WorkoutSessionExercise(
                 position=position,
-                exercise_snapshot={"names": {"en": name}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": name}, "muscle_targets": []},
             )
             for position, name in [(1, "Squat"), (0, "Bench press")]
         ],
@@ -71,7 +71,7 @@ async def test_deleting_session_removes_its_exercises_but_preserves_catalog(
                 WorkoutSessionExercise(
                     position=0,
                     exercise_id=exercise.id,
-                    exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                    exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
                 )
             ],
         )
@@ -108,7 +108,7 @@ async def test_removing_exercise_from_session_deletes_only_that_child(
         exercises=[
             WorkoutSessionExercise(
                 position=position,
-                exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
             )
             for position in [0, 1]
         ],
@@ -142,7 +142,18 @@ async def test_catalog_changes_preserve_session_exercise_snapshot(
     )
     db_session.add_all([exercise, workout])
     await db_session.flush()
-    snapshot = {"names": {"en": "Squat"}, "muscle_groups": ["quadriceps"]}
+    snapshot = {
+        "names": {"en": "Squat"},
+        "muscle_targets": [
+            {
+                "code": "quadriceps",
+                "names": {"en": "Quadriceps"},
+                "role": "primary",
+                "sort_order": 0,
+                "parent": None,
+            }
+        ],
+    }
     item = WorkoutSessionExercise(
         session_id=workout.id,
         exercise_id=exercise.id,
@@ -180,7 +191,7 @@ async def test_session_exercise_rejects_invalid_positions(
             WorkoutSessionExercise(
                 session_id=workout.id,
                 position=position,
-                exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
             )
             for position in positions
         ]

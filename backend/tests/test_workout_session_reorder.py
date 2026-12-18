@@ -38,7 +38,10 @@ async def context(db_session: AsyncSession):
             WorkoutSessionExercise(
                 position=position,
                 notes=f"Note {position}",
-                exercise_snapshot={"names": {"en": str(position)}, "muscle_groups": []},
+                exercise_snapshot={
+                    "names": {"en": str(position)},
+                    "muscle_targets": [],
+                },
                 sets=[
                     WorkoutSessionSet(
                         position=0,
@@ -60,7 +63,7 @@ async def context(db_session: AsyncSession):
         exercises=[
             WorkoutSessionExercise(
                 position=0,
-                exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []},
             )
         ],
     )

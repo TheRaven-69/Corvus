@@ -13,6 +13,7 @@ from app.schemas.workout_session import (
     WorkoutSessionExercisesReorder,
     WorkoutSessionExerciseUpdate,
     WorkoutSessionHistoryRead,
+    WorkoutSessionMuscleSummaryRead,
     WorkoutSessionRead,
     WorkoutSessionSetCreate,
     WorkoutSessionSetUpdate,
@@ -32,6 +33,7 @@ from app.services.exceptions import (
     WorkoutSessionExerciseNotFoundError,
     WorkoutSessionExerciseReplacementNotAllowedError,
     WorkoutSessionNotActiveError,
+    WorkoutSessionNotCompletedError,
     WorkoutSessionNotFoundError,
     WorkoutSessionSetDeletionNotAllowedError,
     WorkoutSessionSetNotFoundError,
@@ -248,10 +250,7 @@ async def add_workout_session_exercise(
             session_id=session_id,
             data=data,
         )
-    except (
-        WorkoutSessionNotFoundError,
-        UnavailableExercisesError,
-    ) as error:
+    except WorkoutSessionNotFoundError as error:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(error),
@@ -259,6 +258,11 @@ async def add_workout_session_exercise(
     except WorkoutSessionNotActiveError as error:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        ) from error
+    except UnavailableExercisesError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(error),
         ) from error
 
@@ -390,7 +394,6 @@ async def replace_workout_session_exercise(
     except (
         WorkoutSessionNotFoundError,
         WorkoutSessionExerciseNotFoundError,
-        UnavailableExercisesError,
     ) as error:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -402,6 +405,11 @@ async def replace_workout_session_exercise(
     ) as error:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        ) from error
+    except UnavailableExercisesError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(error),
         ) from error
 
@@ -508,3 +516,30 @@ async def get_workout_session_history(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get(
+    "/{session_id}/muscle-summary",
+    response_model=WorkoutSessionMuscleSummaryRead,
+)
+async def get_workout_session_muscle_summary(
+    session_id: UUID,
+    current_user: CurrentUser,
+    session: DatabaseSession,
+) -> WorkoutSessionMuscleSummaryRead:
+    try:
+        return await workout_session_service.get_workout_session_muscle_summary(
+            session,
+            user_id=current_user.id,
+            session_id=session_id,
+        )
+    except WorkoutSessionNotFoundError as error:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(error),
+        ) from error
+    except WorkoutSessionNotCompletedError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(error),
+        ) from error

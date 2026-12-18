@@ -126,7 +126,7 @@ async def exercise_ids(db_session: AsyncSession) -> list[UUID]:
         exercises=[
             WorkoutSessionExercise(
                 position=position,
-                exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
             )
             for position in [0, 1]
         ],

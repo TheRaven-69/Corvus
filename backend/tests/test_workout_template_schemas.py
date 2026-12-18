@@ -146,12 +146,16 @@ def test_workout_template_read_serializes_nested_orm_attributes() -> None:
         id=catalog_exercise_id,
         code="bench_press",
         names={"en": "Bench press", "uk": "Жим лежачи"},
-        muscle_groups=[
+        muscle_targets=[
             SimpleNamespace(
                 code="chest",
                 names={"en": "Chest", "uk": "Груди"},
+                role="primary",
+                sort_order=0,
+                parent=None,
             )
         ],
+        archived_at=None,
         created_at=now,
         updated_at=now,
     )
@@ -176,4 +180,5 @@ def test_workout_template_read_serializes_nested_orm_attributes() -> None:
 
     assert result.name == "Push day"
     assert result.exercises[0].exercise.names["uk"] == "Жим лежачи"
+    assert result.exercises[0].exercise.muscle_targets[0].role == "primary"
     assert result.exercises[0].sets[0].target_weight_kg == Decimal("82.50")

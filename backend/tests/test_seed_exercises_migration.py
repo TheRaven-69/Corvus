@@ -1,215 +1,237 @@
-import importlib.util
+from collections import defaultdict
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
-from types import ModuleType
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+import sqlalchemy as sa
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from app.db.models import (
-    Exercise,
-    ExerciseMuscleGroup,
-    MuscleGroup,
-    User,
-    WorkoutSession,
-    WorkoutSessionExercise,
-    WorkoutTemplate,
-    WorkoutTemplateExercise,
-)
-from app.repositories.exercise import list_visible_exercises
-from sqlalchemy import func, select
+from alembic.script import Script, ScriptDirectory
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+SEED_REVISION = "54819c34e37a"
 
 
-def load_migration(filename: str) -> ModuleType:
-    path = Path(__file__).resolve().parents[1] / "migrations" / "versions" / filename
-    spec = importlib.util.spec_from_file_location(path.stem, path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-SEED = load_migration("54819c34e37a_seed_basic_system_exercises.py")
-CATALOG = load_migration("aac1928a382a_create_exercise_catalog_tables.py")
-
-
-async def run_seed(session: AsyncSession, direction: str) -> None:
-    def execute(connection: Connection) -> None:
-        with Operations.context(MigrationContext.configure(connection)):
-            getattr(SEED, direction)()
-
-    connection = await session.connection()
-    await connection.run_sync(execute)
+@pytest.fixture(scope="module")
+def seed_revision() -> Script:
+    scripts = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
+    seed = scripts.get_revision(SEED_REVISION)
+    assert seed is not None
+    return seed
 
 
 @pytest.fixture
-def user() -> User:
-    return User(
-        email="seed@example.com",
-        username="seed_owner",
-        first_name="Seed",
-        last_name="Owner",
-        password_hash="not-a-real-hash",
-    )
-
-
-@pytest.mark.asyncio
-async def test_seed_upgrade_and_downgrade_preserve_unrelated_data(
-    db_session: AsyncSession, user: User
-) -> None:
-    await prepare_groups(db_session)
-    custom = Exercise(owner=user, names={"uk": "Власна вправа"})
-    unrelated = Exercise(code="unrelated", names={"en": "Other exercise"})
-    db_session.add_all([custom, unrelated])
-    await db_session.commit()
-    unrelated_ids = {custom.id, unrelated.id}
-    await run_seed(db_session, "upgrade")
-    await db_session.commit()
-
-    seeded = (
-        await db_session.scalars(
-            select(Exercise).where(Exercise.id.not_in(unrelated_ids))
-        )
-    ).all()
-    assert len(seeded) == 16
-    assert len({item.code for item in seeded}) == 16
-    assert all(item.owner_user_id is None for item in seeded)
-    assert all(set(item.names) == {"uk", "en"} for item in seeded)
-    assert all(
-        all(name.strip() == name and name for name in item.names.values())
-        for item in seeded
-    )
-    assert all(
-        item.created_at is not None and item.updated_at is not None for item in seeded
-    )
-    expected = {
-        code: (uk, en, set(groups)) for code, uk, en, groups in SEED.BASIC_EXERCISES
-    }
-    for item in seeded:
-        uk, en, groups = expected[item.code]
-        assert item.names == {"uk": uk, "en": en}
-        assert {group.code for group in item.muscle_groups} == groups
-    seeded_ids = {item.id for item in seeded}
-    assert seeded_ids <= {
-        item.id for item in await list_visible_exercises(db_session, user.id)
-    }
-    assert seeded_ids <= {
-        item.id for item in await list_visible_exercises(db_session, uuid4())
-    }
-    assert custom.id not in {
-        item.id for item in await list_visible_exercises(db_session, uuid4())
-    }
-
-    await run_seed(db_session, "downgrade")
-    await db_session.commit()
-    assert set(await db_session.scalars(select(Exercise.id))) == unrelated_ids
-    assert (
-        await db_session.scalar(select(func.count()).select_from(ExerciseMuscleGroup))
-        == 0
-    )
-    assert await db_session.scalar(select(func.count()).select_from(MuscleGroup)) == 10
-    await run_seed(db_session, "upgrade")
-    await db_session.commit()
-    assert (
-        set(await db_session.scalars(select(Exercise.id))) == unrelated_ids | seeded_ids
-    )
-
-
-async def prepare_groups(session: AsyncSession) -> None:
-    # Capture the actual group seed from the existing catalog migration.
-    class GroupCollector:
-        def f(self, name: str) -> str:
-            return name
-
-        def create_table(self, *args, **kwargs) -> None:
-            pass
-
-        def create_index(self, *args, **kwargs) -> None:
-            pass
-
-        def bulk_insert(self, table, rows) -> None:
-            session.add_all([MuscleGroup(**row) for row in rows])
-
-    original = CATALOG.op
+def historical_connection(seed_revision: Script) -> Iterator[Connection]:
+    scripts = ScriptDirectory.from_config(Config(str(BACKEND_DIR / "alembic.ini")))
+    engine = sa.create_engine("sqlite:///:memory:")
     try:
-        CATALOG.op = GroupCollector()
-        CATALOG.upgrade()
-    finally:
-        CATALOG.op = original
-    await session.commit()
-
-
-@pytest.mark.asyncio
-async def test_seed_downgrade_rejects_template_references_without_partial_deletion(
-    db_session: AsyncSession, user: User
-) -> None:
-    await prepare_groups(db_session)
-    await run_seed(db_session, "upgrade")
-    template = WorkoutTemplate(
-        user=user,
-        name="Keep template",
-        exercises=[
-            WorkoutTemplateExercise(
-                exercise_id=SEED.exercise_id_for("crunch"), position=0
+        with engine.begin() as connection:
+            sqlite_connection = connection.connection.driver_connection
+            sqlite_connection.create_function(
+                "now", 0, lambda: datetime.now(UTC).isoformat()
             )
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            with Operations.context(MigrationContext.configure(connection)):
+                previous = list(
+                    scripts.iterate_revisions(seed_revision.down_revision, "base")
+                )
+                for revision in reversed(previous):
+                    revision.module.upgrade()
+            yield connection
+    finally:
+        engine.dispose()
+
+
+def run_seed(connection: Connection, seed: Script, direction: str) -> None:
+    with Operations.context(MigrationContext.configure(connection)):
+        getattr(seed.module, direction)()
+
+
+def historical_table(connection: Connection, name: str, *uuid_columns: str) -> sa.Table:
+    # SQLite reflection reports UUID columns as CHAR and loses UUID conversion.
+    def restore_uuid(
+        _inspector: object, table: sa.Table, column: dict[str, object]
+    ) -> None:
+        if table.name == name and column["name"] in uuid_columns:
+            column["type"] = sa.Uuid()
+
+    return sa.Table(
+        name,
+        sa.MetaData(),
+        autoload_with=connection,
+        listeners=[("column_reflect", restore_uuid)],
+    )
+
+
+def insert_owner(connection: Connection) -> UUID:
+    users = historical_table(connection, "users", "id")
+    owner_id = uuid4()
+    connection.execute(
+        users.insert().values(
+            id=owner_id,
+            email="seed@example.com",
+            username="seed_owner",
+            first_name="Seed",
+            last_name="Owner",
+            password_hash="not-a-real-hash",
+        )
+    )
+    return owner_id
+
+
+def test_seed_upgrade_and_downgrade_preserve_unrelated_data(
+    historical_connection: Connection, seed_revision: Script
+) -> None:
+    connection = historical_connection
+    exercises = historical_table(connection, "exercises", "id", "owner_user_id")
+    links = historical_table(connection, "exercise_muscle_groups", "exercise_id")
+    groups = historical_table(connection, "muscle_groups")
+    owner_id = insert_owner(connection)
+    custom_id, unrelated_id = uuid4(), uuid4()
+    connection.execute(
+        exercises.insert(),
+        [
+            {
+                "id": custom_id,
+                "owner_user_id": owner_id,
+                "code": None,
+                "names": {"uk": "Власна вправа"},
+            },
+            {
+                "id": unrelated_id,
+                "owner_user_id": None,
+                "code": "unrelated",
+                "names": {"en": "Other exercise"},
+            },
         ],
     )
-    db_session.add(template)
-    await db_session.commit()
-    link_count = await db_session.scalar(
-        select(func.count()).select_from(ExerciseMuscleGroup)
-    )
-    with pytest.raises(IntegrityError):
-        await run_seed(db_session, "downgrade")
-    await db_session.rollback()
-    assert await db_session.scalar(select(func.count()).select_from(Exercise)) == 16
-    assert (
-        await db_session.scalar(select(func.count()).select_from(ExerciseMuscleGroup))
-        == link_count
-    )
-    assert (
-        await db_session.scalar(
-            select(func.count()).select_from(WorkoutTemplateExercise)
+    unrelated_ids = {custom_id, unrelated_id}
+
+    run_seed(connection, seed_revision, "upgrade")
+
+    seeded = (
+        connection.execute(
+            sa.select(exercises).where(exercises.c.id.not_in(unrelated_ids))
         )
-        == 1
+        .mappings()
+        .all()
+    )
+    assert len(seeded) == 16
+    assert len({item["code"] for item in seeded}) == 16
+    links_by_id: dict[UUID, set[str]] = defaultdict(set)
+    for exercise_id, group_code in connection.execute(sa.select(links)):
+        links_by_id[exercise_id].add(group_code)
+    expected = {
+        code: (uk, en, set(codes))
+        for code, uk, en, codes in seed_revision.module.BASIC_EXERCISES
+    }
+    for item in seeded:
+        uk, en, codes = expected[item["code"]]
+        assert item["id"] == seed_revision.module.exercise_id_for(item["code"])
+        assert item["owner_user_id"] is None
+        assert item["names"] == {"uk": uk, "en": en}
+        assert all(name.strip() == name and name for name in item["names"].values())
+        assert item["created_at"] is not None and item["updated_at"] is not None
+        assert links_by_id[item["id"]] == codes
+
+    run_seed(connection, seed_revision, "downgrade")
+
+    assert set(connection.scalars(sa.select(exercises.c.id))) == unrelated_ids
+    assert connection.scalar(sa.select(sa.func.count()).select_from(links)) == 0
+    assert connection.scalar(sa.select(sa.func.count()).select_from(groups)) == 10
+
+    run_seed(connection, seed_revision, "upgrade")
+    assert set(connection.scalars(sa.select(exercises.c.id))) == unrelated_ids | {
+        item["id"] for item in seeded
+    }
+
+
+def test_seed_downgrade_rejects_template_references_without_partial_deletion(
+    historical_connection: Connection, seed_revision: Script
+) -> None:
+    connection = historical_connection
+    owner_id = insert_owner(connection)
+    templates = historical_table(connection, "workout_templates", "id", "user_id")
+    template_items = historical_table(
+        connection, "workout_template_exercises", "id", "template_id", "exercise_id"
+    )
+    exercises = historical_table(connection, "exercises", "id")
+    links = historical_table(connection, "exercise_muscle_groups", "exercise_id")
+    run_seed(connection, seed_revision, "upgrade")
+    template_id = uuid4()
+    connection.execute(
+        templates.insert().values(
+            id=template_id, user_id=owner_id, name="Keep template"
+        )
+    )
+    connection.execute(
+        template_items.insert().values(
+            id=uuid4(),
+            template_id=template_id,
+            exercise_id=seed_revision.module.exercise_id_for("crunch"),
+            position=0,
+        )
+    )
+    link_count = connection.scalar(sa.select(sa.func.count()).select_from(links))
+    with pytest.raises(IntegrityError), connection.begin_nested():
+        run_seed(connection, seed_revision, "downgrade")
+
+    assert connection.scalar(sa.select(sa.func.count()).select_from(exercises)) == 16
+    assert (
+        connection.scalar(sa.select(sa.func.count()).select_from(links)) == link_count
+    )
+    assert (
+        connection.scalar(sa.select(sa.func.count()).select_from(template_items)) == 1
     )
 
 
-@pytest.mark.asyncio
-async def test_seed_downgrade_preserves_completed_session_snapshot(
-    db_session: AsyncSession, user: User
+def test_seed_downgrade_preserves_completed_session_snapshot(
+    historical_connection: Connection, seed_revision: Script
 ) -> None:
-    await prepare_groups(db_session)
-    await run_seed(db_session, "upgrade")
+    connection = historical_connection
+    owner_id = insert_owner(connection)
+    sessions = historical_table(connection, "workout_sessions", "id", "user_id")
+    items = historical_table(
+        connection, "workout_session_exercises", "id", "session_id", "exercise_id"
+    )
+    run_seed(connection, seed_revision, "upgrade")
     snapshot = {
         "names": {"en": "Crunch", "uk": "Скручування"},
         "muscle_groups": ["core"],
     }
     instant = datetime(2026, 9, 16, tzinfo=UTC)
-    item = WorkoutSessionExercise(
-        position=0,
-        exercise_id=SEED.exercise_id_for("crunch"),
-        exercise_snapshot=snapshot,
+    session_id, item_id = uuid4(), uuid4()
+    connection.execute(
+        sessions.insert().values(
+            id=session_id,
+            user_id=owner_id,
+            name="History",
+            status="completed",
+            started_at=instant,
+            completed_at=instant,
+        )
     )
-    workout = WorkoutSession(
-        user=user,
-        name="History",
-        status="completed",
-        started_at=instant,
-        completed_at=instant,
-        exercises=[item],
+    connection.execute(
+        items.insert().values(
+            id=item_id,
+            session_id=session_id,
+            position=0,
+            exercise_id=seed_revision.module.exercise_id_for("crunch"),
+            exercise_snapshot=snapshot,
+        )
     )
-    db_session.add(workout)
-    await db_session.commit()
-    item_id = item.id
-    await run_seed(db_session, "downgrade")
-    await db_session.commit()
-    db_session.expunge_all()
-    saved = await db_session.get(WorkoutSessionExercise, item_id)
-    assert saved is not None
-    assert saved.exercise_id is None
-    assert saved.exercise_snapshot == snapshot
+
+    run_seed(connection, seed_revision, "downgrade")
+
+    saved = (
+        connection.execute(sa.select(items).where(items.c.id == item_id))
+        .mappings()
+        .one()
+    )
+    assert saved["exercise_id"] is None
+    assert saved["exercise_snapshot"] == snapshot

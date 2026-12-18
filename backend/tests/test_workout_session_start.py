@@ -5,6 +5,7 @@ import pytest
 import pytest_asyncio
 from app.db.models import (
     Exercise,
+    ExerciseMuscleGroup,
     MuscleGroup,
     User,
     WorkoutSession,
@@ -113,7 +114,14 @@ async def plan(db_session: AsyncSession) -> tuple[UUID, UUID, UUID]:
     exercise = Exercise(
         code="squat",
         names={"en": "Squat", "uk": "Присідання"},
-        muscle_groups=[MuscleGroup(code="quadriceps", names={"en": "Quadriceps"})],
+        muscle_targets=[
+            ExerciseMuscleGroup(
+                muscle_group=MuscleGroup(
+                    code="quadriceps", names={"en": "Quadriceps"}, sort_order=0
+                ),
+                role="primary",
+            )
+        ],
     )
     template = WorkoutTemplate(
         user=user,
@@ -164,7 +172,8 @@ async def test_start_copies_and_commits_independent_plan(
     assert item.notes == "Slow descent"
     assert item.exercise_id == exercise_id
     assert item.exercise_snapshot.names == {"en": "Squat", "uk": "Присідання"}
-    assert item.exercise_snapshot.muscle_groups == ["quadriceps"]
+    (target,) = item.exercise_snapshot.muscle_targets
+    assert (target.code, target.role) == ("quadriceps", "primary")
     assert [entry.position for entry in item.sets] == [0, 1]
     assert [entry.planned_reps for entry in item.sets] == [12, 8]
     assert [entry.planned_weight_kg for entry in item.sets] == [None, Decimal("60.50")]

@@ -52,7 +52,7 @@ async def history(db_session: AsyncSession):
                         position=p,
                         exercise_snapshot={
                             "names": {"en": str(p)},
-                            "muscle_groups": [],
+                            "muscle_targets": [],
                         },
                         sets=[
                             WorkoutSessionSet(

@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -5,6 +6,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
+    Exercise,
     WorkoutSession,
     WorkoutSessionExercise,
     WorkoutSessionSet,
@@ -13,12 +15,21 @@ from app.db.models import (
 from app.repositories import exercise as exercise_repository
 from app.repositories import workout_session as workout_session_repository
 from app.repositories import workout_template as workout_template_repository
+from app.schemas.exercise import (
+    MuscleGroupParentRead,
+    MuscleTargetRead,
+    muscle_target_sort_key,
+)
 from app.schemas.workout_session import (
+    MuscleSummaryGroupRead,
+    MuscleSummaryRegionRead,
     WorkoutSessionCreate,
     WorkoutSessionExerciseCreate,
+    WorkoutSessionExerciseSnapshotRead,
     WorkoutSessionExercisesReorder,
     WorkoutSessionExerciseUpdate,
     WorkoutSessionHistoryRead,
+    WorkoutSessionMuscleSummaryRead,
     WorkoutSessionSetCreate,
     WorkoutSessionSetUpdate,
     WorkoutSessionStatsRead,
@@ -36,6 +47,7 @@ from app.services.exceptions import (
     WorkoutSessionExerciseNotFoundError,
     WorkoutSessionExerciseReplacementNotAllowedError,
     WorkoutSessionNotActiveError,
+    WorkoutSessionNotCompletedError,
     WorkoutSessionNotFoundError,
     WorkoutSessionSetDeletionNotAllowedError,
     WorkoutSessionSetNotFoundError,
@@ -116,6 +128,7 @@ async def _get_startable_template(
         session,
         template_id=template_id,
         user_id=user_id,
+        for_update=True,
     )
 
     if template is None:
@@ -129,13 +142,26 @@ async def _get_startable_template(
     return template
 
 
+def build_exercise_snapshot(exercise: Exercise) -> dict[str, object]:
+    targets = [
+        MuscleTargetRead.model_validate(link) for link in exercise.muscle_targets
+    ]
+    targets.sort(key=muscle_target_sort_key)
+
+    return {
+        "names": dict(exercise.names),
+        "muscle_targets": [target.model_dump(mode="json") for target in targets],
+    }
+
+
 def _build_session_exercises(
     template: WorkoutTemplate,
+    exercises_by_id: dict[UUID, Exercise],
 ) -> list[WorkoutSessionExercise]:
     session_exercises: list[WorkoutSessionExercise] = []
 
     for template_exercise in template.exercises:
-        exercise = template_exercise.exercise
+        exercise = exercises_by_id[template_exercise.exercise_id]
 
         session_sets = [
             WorkoutSessionSet(
@@ -152,12 +178,7 @@ def _build_session_exercises(
             WorkoutSessionExercise(
                 exercise_id=exercise.id,
                 position=template_exercise.position,
-                exercise_snapshot={
-                    "names": dict(exercise.names),
-                    "muscle_groups": sorted(
-                        group.code for group in exercise.muscle_groups
-                    ),
-                },
+                exercise_snapshot=build_exercise_snapshot(exercise),
                 notes=template_exercise.notes,
                 sets=session_sets,
             )
@@ -216,12 +237,23 @@ async def start_workout_session(
         if active_workout is not None:
             raise ActiveWorkoutSessionExistsError()
 
+        exercise_ids = {item.exercise_id for item in template.exercises}
+        visible_exercises = await exercise_repository.get_visible_exercises_by_ids(
+            session,
+            user_id=user_id,
+            exercise_ids=exercise_ids,
+            lock_for_share=True,
+        )
+        exercises_by_id = {exercise.id: exercise for exercise in visible_exercises}
+        if exercise_ids - exercises_by_id.keys():
+            raise InvalidWorkoutTemplateError()
+
         workout = await workout_session_repository.create_workout_session(
             session,
             user_id=user_id,
             template_id=template.id,
             name=template.name,
-            exercises=_build_session_exercises(template),
+            exercises=_build_session_exercises(template, exercises_by_id),
         )
 
         saved_workout = await get_workout_session(
@@ -362,10 +394,11 @@ async def add_workout_session_exercise(
             session_id=session_id,
         )
 
-        exercises = await exercise_repository.get_visible_exercises_by_ids(
+        exercises = await exercise_repository.get_selectable_exercises_by_ids(
             session,
             user_id=user_id,
             exercise_ids={data.exercise_id},
+            lock_for_share=True,
         )
 
         if not exercises:
@@ -385,12 +418,7 @@ async def add_workout_session_exercise(
             WorkoutSessionExercise(
                 exercise_id=exercise.id,
                 position=next_position,
-                exercise_snapshot={
-                    "names": dict(exercise.names),
-                    "muscle_groups": sorted(
-                        group.code for group in exercise.muscle_groups
-                    ),
-                },
+                exercise_snapshot=build_exercise_snapshot(exercise),
                 notes=data.notes,
                 sets=[
                     WorkoutSessionSet(
@@ -558,10 +586,11 @@ async def replace_workout_session_exercise(
         if any(item.status == "completed" for item in exercise.sets):
             raise WorkoutSessionExerciseReplacementNotAllowedError()
 
-        available_exercises = await exercise_repository.get_visible_exercises_by_ids(
+        available_exercises = await exercise_repository.get_selectable_exercises_by_ids(
             session,
             user_id=user_id,
             exercise_ids={data.exercise_id},
+            lock_for_share=True,
         )
 
         if not available_exercises:
@@ -573,10 +602,7 @@ async def replace_workout_session_exercise(
         await session.flush()
 
         exercise.exercise_id = replacement.id
-        exercise.exercise_snapshot = {
-            "names": dict(replacement.names),
-            "muscle_groups": sorted(group.code for group in replacement.muscle_groups),
-        }
+        exercise.exercise_snapshot = build_exercise_snapshot(replacement)
         exercise.notes = data.notes
         exercise.sets.extend(
             WorkoutSessionSet(
@@ -772,3 +798,105 @@ async def get_workout_session_stats(
         completed_sessions_count=completed_count,
         average_duration_seconds=average_duration,
     )
+
+
+def build_workout_session_muscle_summary(
+    workout: WorkoutSession,
+) -> WorkoutSessionMuscleSummaryRead:
+    roots: dict[str, MuscleGroupParentRead | MuscleTargetRead] = {}
+    regions_by_root: dict[str, dict[str, MuscleTargetRead]] = {}
+    root_sets: Counter[tuple[str, str]] = Counter()
+    region_sets: Counter[tuple[str, str, str]] = Counter()
+    unspecified_sets: Counter[tuple[str, str]] = Counter()
+    total_working_sets = 0
+
+    for exercise in sorted(workout.exercises, key=lambda item: item.position):
+        count = sum(
+            1
+            for workout_set in exercise.sets
+            if workout_set.status == "completed" and workout_set.set_type == "working"
+        )
+        total_working_sets += count
+        snapshot = WorkoutSessionExerciseSnapshotRead.model_validate(
+            exercise.exercise_snapshot
+        )
+        roles_by_root: dict[str, str] = {}
+
+        for target in snapshot.muscle_targets:
+            root = target.parent or target
+            roots.setdefault(root.code, root)
+
+            if target.role == "primary" or root.code not in roles_by_root:
+                roles_by_root[root.code] = target.role
+
+            if target.parent is None:
+                unspecified_sets[root.code, target.role] += count
+            else:
+                regions_by_root.setdefault(root.code, {}).setdefault(
+                    target.code, target
+                )
+                region_sets[root.code, target.code, target.role] += count
+
+        for code, role in roles_by_root.items():
+            root_sets[code, role] += count
+
+    groups: list[MuscleSummaryGroupRead] = []
+    for root in sorted(roots.values(), key=lambda item: (item.sort_order, item.code)):
+        primary = root_sets[root.code, "primary"]
+        secondary = root_sets[root.code, "secondary"]
+        if primary == 0 and secondary == 0:
+            continue
+
+        regions: list[MuscleSummaryRegionRead] = []
+        for target in sorted(
+            regions_by_root.get(root.code, {}).values(),
+            key=lambda item: (item.sort_order, item.code),
+        ):
+            region_primary = region_sets[root.code, target.code, "primary"]
+            region_secondary = region_sets[root.code, target.code, "secondary"]
+            if region_primary == 0 and region_secondary == 0:
+                continue
+
+            regions.append(
+                MuscleSummaryRegionRead(
+                    code=target.code,
+                    names=target.names,
+                    primary_sets=region_primary,
+                    secondary_sets=region_secondary,
+                )
+            )
+
+        groups.append(
+            MuscleSummaryGroupRead(
+                code=root.code,
+                names=root.names,
+                primary_sets=primary,
+                secondary_sets=secondary,
+                unspecified_primary_sets=unspecified_sets[root.code, "primary"],
+                unspecified_secondary_sets=unspecified_sets[root.code, "secondary"],
+                regions=regions,
+            )
+        )
+
+    return WorkoutSessionMuscleSummaryRead(
+        session_id=workout.id,
+        total_working_sets=total_working_sets,
+        groups=groups,
+    )
+
+
+async def get_workout_session_muscle_summary(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+    session_id: UUID,
+) -> WorkoutSessionMuscleSummaryRead:
+    workout = await get_workout_session(
+        session,
+        user_id=user_id,
+        session_id=session_id,
+    )
+    if workout.status != "completed":
+        raise WorkoutSessionNotCompletedError()
+
+    return build_workout_session_muscle_summary(workout)

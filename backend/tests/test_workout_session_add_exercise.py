@@ -4,6 +4,7 @@ import pytest
 import pytest_asyncio
 from app.db.models import (
     Exercise,
+    ExerciseMuscleGroup,
     MuscleGroup,
     User,
     WorkoutSession,
@@ -11,6 +12,7 @@ from app.db.models import (
     WorkoutSessionSet,
 )
 from app.schemas.workout_session import WorkoutSessionExerciseCreate, WorkoutSessionRead
+from app.services import exercise as exercise_service
 from app.services import workout_session as service
 from app.services.exceptions import (
     UnavailableExercisesError,
@@ -35,9 +37,16 @@ async def catalog(db_session: AsyncSession) -> dict[str, UUID]:
     ]
     db_session.add_all(users)
     await db_session.flush()
-    group = MuscleGroup(code="core", names={"en": "Core"})
+    core = MuscleGroup(code="core", names={"en": "Core"}, sort_order=0)
+    group = MuscleGroup(
+        code="core_rectus", names={"en": "Rectus abdominis"}, sort_order=0, parent=core
+    )
     exercises = [
-        Exercise(code="crunch", names={"en": "Crunch"}, muscle_groups=[group]),
+        Exercise(
+            code="crunch",
+            names={"en": "Crunch"},
+            muscle_targets=[ExerciseMuscleGroup(muscle_group=group, role="primary")],
+        ),
         Exercise(owner_user_id=users[0].id, names={"en": "Own"}),
         Exercise(owner_user_id=users[1].id, names={"en": "Private"}),
     ]
@@ -101,22 +110,34 @@ async def test_add_visible_exercise_persists_ordered_unplanned_sets(
     result = WorkoutSessionRead.model_validate(saved)
     assert len(result.exercises) == 2
     assert result.exercises[1].exercise_snapshot.names == original_names
-    assert result.exercises[1].exercise_snapshot.muscle_groups == (
-        ["core"] if kind == "system" else []
-    )
+    targets = result.exercises[1].exercise_snapshot.muscle_targets
+    if kind == "system":
+        (target,) = targets
+        assert (target.code, target.role) == ("core_rectus", "primary")
+        assert target.parent is not None and target.parent.code == "core"
+    else:
+        assert targets == []
 
 
-@pytest.mark.parametrize("missing", [False, True])
+@pytest.mark.parametrize("kind", ["private", "missing", "archived"])
 @pytest.mark.asyncio
-async def test_add_rejects_private_or_missing_catalog_exercise(
-    db_session: AsyncSession, catalog: dict[str, UUID], missing: bool
+async def test_add_rejects_unavailable_catalog_exercise(
+    db_session: AsyncSession, catalog: dict[str, UUID], kind: str
 ) -> None:
+    if kind == "archived":
+        exercise_id = catalog["custom"]
+        await exercise_service.archive_custom_exercise(
+            db_session, user_id=catalog["owner"], exercise_id=exercise_id
+        )
+    else:
+        exercise_id = uuid4() if kind == "missing" else catalog["private"]
+
     with pytest.raises(UnavailableExercisesError):
         await service.add_workout_session_exercise(
             db_session,
             user_id=catalog["owner"],
             session_id=catalog["session"],
-            data=request(uuid4() if missing else catalog["private"]),
+            data=request(exercise_id),
         )
     assert (
         await db_session.scalar(

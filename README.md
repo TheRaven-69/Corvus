@@ -1,33 +1,38 @@
 # Corvus
 
 Corvus is a workout planning and tracking application for people who want a
-structured alternative to notes and spreadsheets. It is an early MVP: account
-management, exercises, and reusable workout templates are implemented across
-the API and frontend. Performing and recording a workout is not implemented yet.
+structured alternative to notes and spreadsheets. The backend supports the
+personal workout flow from account registration to exercise selection, reusable
+templates, workout recording, session history, and post-workout muscle summaries.
 
 ## Current implementation
 
-| Capability | Status |
-| --- | --- |
-| Registration, sign-in, session restoration, sign-out | Implemented |
-| Access tokens and rotating HttpOnly refresh-cookie sessions | Implemented |
-| System/personal exercise catalog and personal exercise creation | Implemented |
-| Private workout-template creation, listing, editing, deletion | Implemented |
-| Ordered exercises and planned sets, reps, weight, notes | Implemented |
-| English/Ukrainian UI and responsive navigation | Implemented |
-| Dashboard metrics and charts | Empty UI placeholders |
-| Start/record/complete workout sessions | Not implemented |
-| Workout history and exercise progress | Not implemented |
-| Achievements and settings flows | Not implemented |
+| Capability | Backend | Frontend on this branch |
+| --- | --- | --- |
+| Account registration, login, refresh sessions, logout | Complete | Existing UI |
+| Exercise catalog with personal exercise creation, editing, copying, and archiving | Complete | Catalog UI requires API integration |
+| 12 muscle groups, 38 regions, and primary/secondary exercise targets | Complete | Integration pending |
+| Private templates with ordered exercises, sets, reps, weight, and notes | Complete | Existing builder requires updated exercise types |
+| Start, edit, record, complete, and cancel workout sessions | Complete | Integration pending |
+| Workout history and completed-session duration statistics | Complete | Integration pending |
+| Historical exercise snapshots and completed-workout muscle summaries | Complete | Muscle visualization pending |
 
-The template builder includes an exercise library, individual exercise cards,
-warm-up/working sets, validation, a live plan summary, and unsaved-change guards.
-Desktop navigation collapses to an icon rail using the Corvus brand control;
-mobile navigation is fixed at the bottom. All implemented screens share the
-warm, dark-and-gold visual direction from the supplied Figma Make reference.
+The exercise catalog contains 16 seeded system exercises. Personal exercise
+edits preserve exercise identity; archiving preserves existing templates and
+workout history. Sessions store snapshots of exercise names, muscle targets,
+roles, and hierarchy metadata.
 
-The next MVP milestone is starting a session from a template, recording completed
-sets, and completing it. History and exercise progress follow that flow.
+The muscle-summary endpoint counts completed working sets for each muscle group
+and region, with separate primary and secondary participation. This provides
+the data for the future interactive muscle map.
+
+The `feature/exercise-muscle-groups` branch contains the completed backend
+implementation. Its existing React client has authentication, responsive
+English/Ukrainian navigation, an exercise catalog, and a template builder. The
+client uses the previous exercise API fields and requires integration with the
+new `muscle_targets` contract before the exercise and template flows can be used
+with this backend. Workout recording and muscle-map UI integration are the next
+milestone on the frontend branch.
 
 ## Technology and structure
 
@@ -53,20 +58,20 @@ are not required to run the application.
 ## Quick start
 
 Install Docker with Compose and Node.js 24 (the version used by frontend CI).
-The commands below use PowerShell; in Bash use `npm` instead of `npm.cmd`.
+The commands below use Bash, including Git Bash on Windows.
 
 ### Backend
 
 From the repository root, create configuration only if it does not exist:
 
-```powershell
-if (!(Test-Path backend/.env)) { Copy-Item backend/.env.example backend/.env }
+```bash
+test -f backend/.env || cp backend/.env.example backend/.env
 ```
 
 Set `POSTGRES_PASSWORD` and `CORVUS_JWT_SECRET_KEY` in `backend/.env`. For local
 HTTP development use `CORVUS_DEBUG=true`. Then:
 
-```powershell
+```bash
 cd backend
 docker compose up --build
 ```
@@ -80,10 +85,10 @@ Default endpoints are [API health](http://localhost:8000/health) and
 
 In a second terminal, from the repository root:
 
-```powershell
+```bash
 cd frontend
-npm.cmd ci
-npm.cmd run dev
+npm ci
+npm run dev
 ```
 
 Open the URL printed by Vite, normally `http://localhost:5173`.
@@ -92,8 +97,8 @@ The frontend API default is `http://localhost:8000`; customize
 frontend origin in backend `CORVUS_CORS_ORIGINS`, and use matching local
 hostnames for cookie authentication. Restart Vite after changing its environment.
 
-Create an account, sign in, browse or create exercises, then build a template.
-Workout-start controls remain disabled until session recording is implemented.
+Use the interactive API documentation to exercise the complete backend flow
+while the frontend integration is pending.
 
 Do not commit `.env` files or use example secrets in production. Refresh cookies
 are HttpOnly and become Secure when backend debug is false; production requires
@@ -104,30 +109,51 @@ HTTPS. The development Compose configuration is not a production deployment guid
 Backend, from `backend/` with its Python environment and development dependencies
 installed (see its README):
 
-```powershell
+```bash
 python scripts/run_unit_tests.py
 python -m ruff check .
 python -m ruff format --check .
 ```
 
-Frontend, from `frontend/`:
+Run the full backend suite with Docker running and the `postgres:18` image
+available locally:
 
-```powershell
-npm.cmd test
-npm.cmd run lint
-npm.cmd run build
+```bash
+CORVUS_DATABASE_URL='sqlite+aiosqlite:///:memory:' \
+  CORVUS_RUN_POSTGRES_MIGRATION_TESTS=1 pytest -q
 ```
 
-CI runs these respective quality checks. Backend coverage includes API,
-authorization, schemas, services, and persistence behavior. Frontend tests cover
-rendered behavior with mocked HTTP responses, including template editing and
-keyboard interactions. There is no committed full-stack browser E2E or visual
-regression suite; a passing frontend suite does not verify a live API deployment.
+PostgreSQL migration and concurrency tests run against disposable containers.
+The ordinary unit tests use SQLite. The expected full-suite result for the
+completed backend feature is 939 passing tests.
+
+Check the version and ORM consistency of an initialized local database:
+
+```bash
+alembic current
+alembic check
+```
+
+The exercise feature migration head is `db1bc1eed9ac`.
+
+Frontend, from `frontend/`:
+
+```bash
+npm test
+npm run lint
+npm run build
+```
+
+CI runs the backend unit suite and quality checks, along with frontend tests,
+lint, and build. Backend coverage includes API behavior, ownership, persistence,
+historical data integrity, migration tests, and concurrent writes. Frontend
+tests cover rendered behavior with mocked HTTP responses, including template
+editing and keyboard interactions. End-to-end verification with the updated
+backend belongs to frontend integration.
 
 ## Scope
 
-Complete the personal workout flow before adding platform features. Coach roles,
-nutrition, AI recommendations, and gym management are future ideas, not current
-MVP capabilities. Historical sessions must eventually remain stable when their
-source template changes; that is a requirement for the upcoming session feature,
-not a claim that session history already exists.
+Complete the personal workout flow across the backend and frontend before
+adding platform features. Historical sessions remain stable when their source
+templates or exercises change. Per-exercise progress visualization, coach roles,
+nutrition, AI recommendations, and gym management remain future product work.
