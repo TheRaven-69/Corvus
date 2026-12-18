@@ -72,3 +72,8 @@ class WorkoutSessionCompletionNotAllowedError(WorkoutSessionServiceError):
 class WorkoutSessionCancellationNotAllowedError(WorkoutSessionServiceError):
     def __init__(self) -> None:
         super().__init__("A completed session cannot be cancelled")
+
+
+class WorkoutSessionNotCompletedError(WorkoutSessionServiceError):
+    def __init__(self) -> None:
+        super().__init__("Muscle summary requires a completed workout session")

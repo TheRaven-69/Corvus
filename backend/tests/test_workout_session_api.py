@@ -18,6 +18,212 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
+@pytest.mark.parametrize("complete_working_set", [True, False])
+@pytest.mark.asyncio
+async def test_muscle_summary_api_preserves_historical_counts(
+    api_client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    complete_working_set: bool,
+) -> None:
+    class SQLiteClock:
+        @staticmethod
+        def now(tz):
+            return datetime.now(tz).replace(tzinfo=None)
+
+    monkeypatch.setattr(workout_session_service, "datetime", SQLiteClock)
+    headers, _ = await login(api_client, "summary_owner")
+    shoulders = MuscleGroup(code="shoulders", names={"en": "Shoulders"}, sort_order=0)
+    front = MuscleGroup(
+        code="shoulders_front",
+        names={"en": "Front delts"},
+        parent=shoulders,
+        sort_order=0,
+    )
+    side = MuscleGroup(
+        code="shoulders_side",
+        names={"en": "Side delts"},
+        parent=shoulders,
+        sort_order=1,
+    )
+    back = MuscleGroup(code="back", names={"en": "Back"}, sort_order=1)
+    db_session.add_all([front, side, back])
+    await db_session.commit()
+
+    created = await api_client.post(
+        "/exercises",
+        headers=headers,
+        json={
+            "name": "Shoulder press",
+            "locale": "en",
+            "muscle_targets": [
+                {"code": "shoulders_front", "role": "primary"},
+                {"code": "shoulders_side", "role": "secondary"},
+            ],
+        },
+    )
+    assert created.status_code == 201, created.text
+    exercise_id = created.json()["id"]
+    template = await api_client.post(
+        "/workout-templates",
+        headers=headers,
+        json={
+            "name": "Shoulders",
+            "exercises": [
+                {
+                    "exercise_id": exercise_id,
+                    "position": 0,
+                    "sets": [
+                        {"position": 0, "set_type": "warmup", "target_reps": 10},
+                        {"position": 1, "set_type": "working", "target_reps": 8},
+                        {"position": 2, "set_type": "working", "target_reps": 8},
+                    ],
+                }
+            ],
+        },
+    )
+    assert template.status_code == 201, template.text
+    started = await api_client.post(
+        "/workout-sessions",
+        headers=headers,
+        json={"template_id": template.json()["id"]},
+    )
+    assert started.status_code == 201, started.text
+    workout = started.json()
+    path = f"/workout-sessions/{workout['id']}"
+    summary_path = f"{path}/muscle-summary"
+    sets = workout["exercises"][0]["sets"]
+    for workout_set in sets[: 2 if complete_working_set else 1]:
+        recorded = await api_client.patch(
+            f"{path}/sets/{workout_set['id']}",
+            headers=headers,
+            json={"actual_reps": 8, "status": "completed"},
+        )
+        assert recorded.status_code == 200, recorded.text
+    completed = await api_client.post(f"{path}/complete", headers=headers)
+    assert completed.status_code == 200, completed.text
+
+    summary = await api_client.get(summary_path, headers=headers)
+    assert summary.status_code == 200, summary.text
+    expected_groups = (
+        [
+            {
+                "code": "shoulders",
+                "names": {"en": "Shoulders"},
+                "primary_sets": 1,
+                "secondary_sets": 0,
+                "unspecified_primary_sets": 0,
+                "unspecified_secondary_sets": 0,
+                "regions": [
+                    {
+                        "code": "shoulders_front",
+                        "names": {"en": "Front delts"},
+                        "primary_sets": 1,
+                        "secondary_sets": 0,
+                    },
+                    {
+                        "code": "shoulders_side",
+                        "names": {"en": "Side delts"},
+                        "primary_sets": 0,
+                        "secondary_sets": 1,
+                    },
+                ],
+            }
+        ]
+        if complete_working_set
+        else []
+    )
+    expected = {
+        "session_id": workout["id"],
+        "total_working_sets": int(complete_working_set),
+        "groups": expected_groups,
+    }
+    assert summary.json() == expected
+
+    updated = await api_client.patch(
+        f"/exercises/{exercise_id}",
+        headers=headers,
+        json={
+            "name": "Renamed exercise",
+            "locale": "en",
+            "muscle_targets": [{"code": "back", "role": "primary"}],
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    archived = await api_client.delete(f"/exercises/{exercise_id}", headers=headers)
+    assert archived.status_code == 204, archived.text
+    after_edit = await api_client.get(summary_path, headers=headers)
+    assert after_edit.status_code == 200, after_edit.text
+    assert after_edit.json() == expected
+
+
+@pytest.mark.parametrize("status", ["in_progress", "cancelled"])
+@pytest.mark.asyncio
+async def test_muscle_summary_api_rejects_non_completed_sessions(
+    api_client: AsyncClient, db_session: AsyncSession, status: str
+) -> None:
+    headers, owner = await login(api_client, "summary_incomplete")
+    workout = WorkoutSession(user_id=owner, name="Workout", status=status)
+    db_session.add(workout)
+    await db_session.commit()
+    response = await api_client.get(
+        f"/workout-sessions/{workout.id}/muscle-summary", headers=headers
+    )
+    assert response.status_code == 409, response.text
+    assert response.json() == {
+        "detail": "Muscle summary requires a completed workout session"
+    }
+
+
+@pytest.mark.asyncio
+async def test_muscle_summary_api_hides_foreign_and_missing_sessions(
+    api_client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, _ = await login(api_client, "summary_reader")
+    _, other = await login(api_client, "summary_other")
+    start = datetime.now(UTC)
+    workouts = [
+        WorkoutSession(
+            user_id=other,
+            name="Private",
+            status=status,
+            started_at=start,
+            completed_at=start + timedelta(minutes=10)
+            if status == "completed"
+            else None,
+        )
+        for status in ("completed", "in_progress", "cancelled")
+    ]
+    db_session.add_all(workouts)
+    await db_session.commit()
+    for session_id in [*(workout.id for workout in workouts), uuid4()]:
+        response = await api_client.get(
+            f"/workout-sessions/{session_id}/muscle-summary", headers=headers
+        )
+        assert response.status_code == 404, response.text
+        assert response.json() == {"detail": "Workout session not found"}
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalid"}])
+@pytest.mark.asyncio
+async def test_muscle_summary_api_requires_authentication(
+    api_client: AsyncClient, headers: dict[str, str]
+) -> None:
+    response = await api_client.get(
+        f"/workout-sessions/{uuid4()}/muscle-summary", headers=headers
+    )
+    assert response.status_code == 401, response.text
+
+
+@pytest.mark.asyncio
+async def test_muscle_summary_api_rejects_invalid_uuid(api_client: AsyncClient) -> None:
+    headers, _ = await login(api_client, "summary_invalid_id")
+    response = await api_client.get(
+        "/workout-sessions/invalid/muscle-summary", headers=headers
+    )
+    assert response.status_code == 422, response.text
+
+
 @pytest.mark.asyncio
 async def test_stats_api_averages_only_owned_completed_sessions(
     api_client: AsyncClient, db_session: AsyncSession
@@ -109,7 +315,7 @@ async def test_history_api_paginates_and_hides_private_and_active_sessions(
                         position=0,
                         exercise_snapshot={
                             "names": {"en": "Squat"},
-                            "muscle_groups": [],
+                            "muscle_targets": [],
                         },
                         sets=[
                             WorkoutSessionSet(
@@ -365,7 +571,7 @@ async def test_reorder_api_persists_requested_order(
             session_id=workout_id,
             position=3,
             notes="Keep",
-            exercise_snapshot={"names": {"en": "Row"}, "muscle_groups": []},
+            exercise_snapshot={"names": {"en": "Row"}, "muscle_targets": []},
             sets=[WorkoutSessionSet(position=0, set_type="working", planned_reps=8)],
         )
     )
@@ -433,7 +639,7 @@ async def test_reorder_api_rejects_invalid_operation(
     headers, workout_id, _ = editable_set
     other_headers, other_id = await login(api_client, "reorder_outsider")
     foreign = WorkoutSessionExercise(
-        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []}
+        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []}
     )
     db_session.add(WorkoutSession(user_id=other_id, name="Other", exercises=[foreign]))
     if case == "omitted":
@@ -441,7 +647,7 @@ async def test_reorder_api_rejects_invalid_operation(
             WorkoutSessionExercise(
                 session_id=workout_id,
                 position=1,
-                exercise_snapshot={"names": {"en": "Extra"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Extra"}, "muscle_targets": []},
             )
         )
     if case in {"completed", "cancelled"}:
@@ -581,6 +787,7 @@ async def test_replace_exercise_api_rejects_protected_state(
         "foreign_exercise",
         "missing_catalog",
         "private_catalog",
+        "archived_catalog",
     ],
 )
 @pytest.mark.asyncio
@@ -592,14 +799,22 @@ async def test_replace_exercise_api_rejects_wrong_resource(
     item = await db_session.get(WorkoutSessionSet, set_id)
     exercise_id = item.session_exercise_id
     foreign = WorkoutSessionExercise(
-        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []}
+        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []}
     )
     private = Exercise(owner_user_id=other_id, names={"en": "Private"})
+    owned_workout = await db_session.get(WorkoutSession, workout_id)
+    assert owned_workout is not None
+    archived = Exercise(
+        owner_user_id=owned_workout.user_id,
+        names={"en": "Archived"},
+        archived_at=datetime.now(UTC),
+    )
     public = Exercise(code="public-replacement", names={"en": "Public"})
     db_session.add_all(
         [
             private,
             public,
+            archived,
             WorkoutSession(user_id=other_id, name="Other", exercises=[foreign]),
         ]
     )
@@ -612,13 +827,12 @@ async def test_replace_exercise_api_rejects_wrong_resource(
         if case == "missing_exercise"
         else exercise_id
     )
-    catalog_id = (
-        private.id
-        if case == "private_catalog"
-        else uuid4()
-        if case == "missing_catalog"
-        else public.id
-    )
+    unavailable_catalog = {
+        "private_catalog": private.id,
+        "missing_catalog": uuid4(),
+        "archived_catalog": archived.id,
+    }
+    catalog_id = unavailable_catalog.get(case, public.id)
     auth = (
         {} if case == "no_auth" else other_headers if case == "other_user" else headers
     )
@@ -629,7 +843,13 @@ async def test_replace_exercise_api_rejects_wrong_resource(
         headers=auth,
         json={"exercise_id": str(catalog_id), "sets": [{}]},
     )
-    assert response.status_code == (401 if case == "no_auth" else 404), response.text
+    if case in unavailable_catalog:
+        assert response.status_code == 422, response.text
+        assert response.json() == {"detail": f"Unavailable exercises: {catalog_id}"}
+    else:
+        assert response.status_code == (401 if case == "no_auth" else 404), (
+            response.text
+        )
     saved = await api_client.get(url, headers=headers)
     assert saved.json() == original
 
@@ -702,7 +922,7 @@ async def test_delete_exercise_api_rejects_wrong_resource(
     item = await db_session.get(WorkoutSessionSet, set_id)
     exercise_id = item.session_exercise_id
     foreign = WorkoutSessionExercise(
-        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []}
+        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []}
     )
     db_session.add(WorkoutSession(user_id=other_id, name="Other", exercises=[foreign]))
     await db_session.commit()
@@ -800,7 +1020,7 @@ async def test_delete_set_api_rejects_wrong_resource(
             exercises=[
                 WorkoutSessionExercise(
                     position=0,
-                    exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []},
+                    exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []},
                     sets=[foreign_set],
                 )
             ],
@@ -889,7 +1109,7 @@ async def test_add_set_api_rejects_wrong_resource(
     original_set = await db_session.get(WorkoutSessionSet, set_id)
     exercise_id = original_set.session_exercise_id
     foreign = WorkoutSessionExercise(
-        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []}
+        position=0, exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []}
     )
     db_session.add(WorkoutSession(user_id=other_id, name="Other", exercises=[foreign]))
     await db_session.commit()
@@ -1020,7 +1240,14 @@ async def test_add_exercise_api_auth_and_private_resources(
     headers, workout_id, _ = editable_set
     other_headers, other_id = await login(api_client, "other_adder")
     private = Exercise(owner_user_id=other_id, names={"en": "Private"})
-    db_session.add(private)
+    owned_workout = await db_session.get(WorkoutSession, workout_id)
+    assert owned_workout is not None
+    archived = Exercise(
+        owner_user_id=owned_workout.user_id,
+        names={"en": "Archived"},
+        archived_at=datetime.now(UTC),
+    )
+    db_session.add_all([private, archived])
     await db_session.commit()
     private_id = str(private.id)
     url = f"/workout-sessions/{workout_id}"
@@ -1029,8 +1256,9 @@ async def test_add_exercise_api_auth_and_private_resources(
         ({}, workout_id, private_id, 401),
         (other_headers, workout_id, private_id, 404),
         (headers, uuid4(), private_id, 404),
-        (headers, workout_id, private_id, 404),
-        (headers, workout_id, str(uuid4()), 404),
+        (headers, workout_id, private_id, 422),
+        (headers, workout_id, str(uuid4()), 422),
+        (headers, workout_id, str(archived.id), 422),
     ]
     for auth, session_id, exercise_id, expected in cases:
         response = await api_client.post(
@@ -1039,6 +1267,10 @@ async def test_add_exercise_api_auth_and_private_resources(
             json={"exercise_id": exercise_id, "sets": [{}]},
         )
         assert response.status_code == expected, response.text
+        if expected == 422:
+            assert response.json() == {
+                "detail": f"Unavailable exercises: {exercise_id}"
+            }
     saved = await api_client.get(url, headers=headers)
     assert saved.json()["exercises"] == original["exercises"]
 
@@ -1112,7 +1344,7 @@ async def test_patch_exercise_notes_auth_and_cross_session_isolation(
     exercise_id = item.session_exercise_id
     foreign_exercise = WorkoutSessionExercise(
         position=0,
-        exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []},
+        exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []},
         notes="Keep",
     )
     db_session.add(
@@ -1215,7 +1447,7 @@ async def editable_set(
         exercises=[
             WorkoutSessionExercise(
                 position=0,
-                exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
                 sets=[item],
             )
         ],
@@ -1334,7 +1566,7 @@ async def test_patch_set_rejects_foreign_workout_and_mismatched_set(
         exercises=[
             WorkoutSessionExercise(
                 position=0,
-                exercise_snapshot={"names": {"en": "Other"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Other"}, "muscle_targets": []},
                 sets=[other_set],
             )
         ],
@@ -1358,12 +1590,15 @@ async def test_patch_set_rejects_foreign_workout_and_mismatched_set(
     assert saved.actual_reps is None
 
 
+@pytest.mark.parametrize("archive_before_start", [False, True])
 @pytest.mark.asyncio
 async def test_template_start_and_read_http_flow(
-    api_client: AsyncClient, db_session: AsyncSession
+    api_client: AsyncClient, db_session: AsyncSession, archive_before_start: bool
 ) -> None:
     headers, _ = await login(api_client, "owner")
-    db_session.add(MuscleGroup(code="quadriceps", names={"en": "Quadriceps"}))
+    db_session.add(
+        MuscleGroup(code="quadriceps", names={"en": "Quadriceps"}, sort_order=0)
+    )
     await db_session.commit()
     exercise = await api_client.post(
         "/exercises",
@@ -1371,7 +1606,7 @@ async def test_template_start_and_read_http_flow(
         json={
             "name": "Custom squat",
             "locale": "en",
-            "muscle_group_codes": ["quadriceps"],
+            "muscle_targets": [{"code": "quadriceps", "role": "primary"}],
         },
     )
     assert exercise.status_code == 201, exercise.text
@@ -1399,6 +1634,16 @@ async def test_template_start_and_read_http_flow(
     )
     assert template.status_code == 201, template.text
     payload = {"template_id": template.json()["id"]}
+    if archive_before_start:
+        archived = await api_client.delete(
+            f"/exercises/{exercise.json()['id']}", headers=headers
+        )
+        assert archived.status_code == 204, archived.text
+        saved = await api_client.get(
+            f"/workout-templates/{payload['template_id']}", headers=headers
+        )
+        assert saved.status_code == 200, saved.text
+        assert saved.json()["exercises"][0]["exercise"]["archived_at"] is not None
     response = await api_client.post("/workout-sessions", headers=headers, json=payload)
     assert response.status_code == 201, response.text
     body = response.json()
@@ -1409,6 +1654,12 @@ async def test_template_start_and_read_http_flow(
     item = body["exercises"][0]
     assert item["notes"] == "Slow descent"
     assert item["exercise_snapshot"]["names"]["en"] == "Custom squat"
+    (target,) = item["exercise_snapshot"]["muscle_targets"]
+    assert (target["code"], target["role"], target["parent"]) == (
+        "quadriceps",
+        "primary",
+        None,
+    )
     assert item["sets"][0]["planned_reps"] == 8
     assert item["sets"][0]["planned_weight_kg"] == "60.50"
     assert item["sets"][0]["actual_reps"] is None
@@ -1423,6 +1674,13 @@ async def test_template_start_and_read_http_flow(
     assert (
         await db_session.scalar(select(func.count()).select_from(WorkoutSession)) == 1
     )
+    recorded = await api_client.patch(
+        f"/workout-sessions/{body['id']}/sets/{item['sets'][0]['id']}",
+        headers=headers,
+        json={"actual_reps": 8, "status": "completed"},
+    )
+    assert recorded.status_code == 200, recorded.text
+    assert recorded.json()["exercises"][0]["sets"][0]["status"] == "completed"
 
 
 @pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer invalid"}])
@@ -1497,7 +1755,7 @@ async def test_get_session_returns_owned_workout_in_any_state(
         exercises=[
             WorkoutSessionExercise(
                 position=0,
-                exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
                 sets=[
                     WorkoutSessionSet(position=0, set_type="working", planned_reps=8)
                 ],
@@ -1615,7 +1873,7 @@ async def test_active_workout_returns_only_owned_ordered_tree(
                 position=position,
                 exercise_snapshot={
                     "names": {"en": name, "uk": "Вправа"},
-                    "muscle_groups": [],
+                    "muscle_targets": [],
                 },
                 sets=[
                     WorkoutSessionSet(

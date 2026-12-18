@@ -36,7 +36,7 @@ async def context(db_session: AsyncSession) -> tuple[UUID, UUID, UUID, UUID]:
                 WorkoutSessionExercise(
                     position=0,
                     notes="Original",
-                    exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                    exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
                     sets=[
                         WorkoutSessionSet(
                             position=0, set_type="working", planned_reps=8

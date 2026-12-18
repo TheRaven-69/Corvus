@@ -8,6 +8,10 @@
 /.impeccable/
 /skills-lock.json
 
+# Temporary browser inspection artifacts
+.playwright-cli/
+/frontend/output/
+
 # Agent instruction file is local for this workspace
 AGENTS.md
 DESIGN.md

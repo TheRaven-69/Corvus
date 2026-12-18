@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
+from app.schemas.exercise import MuscleTargetRead
+
 
 class WorkoutSessionCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -28,7 +30,7 @@ class WorkoutSessionSetRead(BaseModel):
 
 class WorkoutSessionExerciseSnapshotRead(BaseModel):
     names: dict[str, str]
-    muscle_groups: list[str]
+    muscle_targets: list[MuscleTargetRead]
 
 
 class WorkoutSessionExerciseRead(BaseModel):
@@ -134,3 +136,22 @@ class WorkoutSessionHistoryRead(BaseModel):
 class WorkoutSessionStatsRead(BaseModel):
     completed_sessions_count: int = Field(ge=0)
     average_duration_seconds: float | None = Field(ge=0)
+
+
+class MuscleSummaryRegionRead(BaseModel):
+    code: str
+    names: dict[str, str]
+    primary_sets: int = Field(default=0, ge=0)
+    secondary_sets: int = Field(default=0, ge=0)
+
+
+class MuscleSummaryGroupRead(MuscleSummaryRegionRead):
+    unspecified_primary_sets: int = Field(default=0, ge=0)
+    unspecified_secondary_sets: int = Field(default=0, ge=0)
+    regions: list[MuscleSummaryRegionRead] = Field(default_factory=list)
+
+
+class WorkoutSessionMuscleSummaryRead(BaseModel):
+    session_id: UUID
+    total_working_sets: int = Field(ge=0)
+    groups: list[MuscleSummaryGroupRead]

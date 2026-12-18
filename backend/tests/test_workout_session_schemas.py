@@ -74,7 +74,7 @@ def test_session_read_serializes_full_nested_workout() -> None:
                 exercise_id=None,
                 exercise_snapshot={
                     "names": {"uk": "Присідання"},
-                    "muscle_groups": ["quadriceps"],
+                    "muscle_targets": [],
                 },
                 sets=[
                     WorkoutSessionSet(
@@ -107,7 +107,19 @@ def test_exercise_read_serializes_snapshot_and_nested_sets(
 ) -> None:
     snapshot = {
         "names": {"uk": "Присідання", "en": "Squat"},
-        "muscle_groups": ["quadriceps", "glutes"],
+        "muscle_targets": [
+            {
+                "code": "glutes_maximus",
+                "names": {"en": "Gluteus maximus"},
+                "role": "primary",
+                "sort_order": 0,
+                "parent": {
+                    "code": "glutes",
+                    "names": {"en": "Glutes"},
+                    "sort_order": 7,
+                },
+            }
+        ],
     }
     exercise = WorkoutSessionExercise(
         id=uuid4(),
@@ -145,7 +157,7 @@ def test_exercise_read_allows_empty_sets_and_notes() -> None:
         id=uuid4(),
         position=0,
         exercise_id=None,
-        exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+        exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
         sets=[],
     )
     result = WorkoutSessionExerciseRead.model_validate(exercise)
@@ -156,9 +168,10 @@ def test_exercise_read_allows_empty_sets_and_notes() -> None:
 @pytest.mark.parametrize(
     "snapshot",
     [
-        {"muscle_groups": []},
+        {"muscle_targets": []},
         {"names": {"en": "Squat"}},
-        {"names": {"en": "Squat"}, "muscle_groups": "quadriceps"},
+        {"names": {"en": "Squat"}, "muscle_targets": "quadriceps"},
+        {"names": {"en": "Squat"}, "muscle_groups": ["quadriceps"]},
     ],
 )
 def test_exercise_read_rejects_malformed_snapshot(snapshot: dict[str, object]) -> None:

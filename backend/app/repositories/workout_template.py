@@ -5,7 +5,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.db.models import Exercise, WorkoutTemplate, WorkoutTemplateExercise
+from app.db.models import (
+    Exercise,
+    ExerciseMuscleGroup,
+    MuscleGroup,
+    WorkoutTemplate,
+    WorkoutTemplateExercise,
+)
 
 
 async def get_workout_template_by_id(
@@ -13,6 +19,7 @@ async def get_workout_template_by_id(
     *,
     template_id: UUID,
     user_id: UUID,
+    for_update: bool = False,
 ) -> WorkoutTemplate | None:
     statement = (
         select(WorkoutTemplate)
@@ -26,10 +33,14 @@ async def get_workout_template_by_id(
             ),
             selectinload(WorkoutTemplate.exercises)
             .selectinload(WorkoutTemplateExercise.exercise)
-            .selectinload(Exercise.muscle_groups),
+            .selectinload(Exercise.muscle_targets)
+            .selectinload(ExerciseMuscleGroup.muscle_group)
+            .selectinload(MuscleGroup.parent),
         )
         .execution_options(populate_existing=True)
     )
+    if for_update:
+        statement = statement.with_for_update(of=WorkoutTemplate)
     result = await session.execute(statement)
 
     return result.scalar_one_or_none()
@@ -49,7 +60,9 @@ async def list_workout_templates(
             ),
             selectinload(WorkoutTemplate.exercises)
             .selectinload(WorkoutTemplateExercise.exercise)
-            .selectinload(Exercise.muscle_groups),
+            .selectinload(Exercise.muscle_targets)
+            .selectinload(ExerciseMuscleGroup.muscle_group)
+            .selectinload(MuscleGroup.parent),
         )
         .order_by(
             WorkoutTemplate.created_at.desc(),

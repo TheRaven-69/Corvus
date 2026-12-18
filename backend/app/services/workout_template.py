@@ -1,3 +1,4 @@
+from collections import Counter
 from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,22 +21,31 @@ from app.services.exceptions import (
 )
 
 
-async def _validate_exercises_are_visible(
+async def _validate_template_exercises(
     session: AsyncSession,
     *,
     user_id: UUID,
     exercises: list[WorkoutTemplateExerciseCreate],
+    previous_counts: Counter[UUID] | None = None,
 ) -> None:
-    requested_ids = {item.exercise_id for item in exercises}
+    requested_counts = Counter(item.exercise_id for item in exercises)
+    original_counts = previous_counts if previous_counts is not None else Counter()
 
     visible_exercises = await exercise_repository.get_visible_exercises_by_ids(
         session,
         user_id=user_id,
-        exercise_ids=requested_ids,
+        exercise_ids=set(requested_counts),
+        lock_for_share=True,
     )
 
     found_ids = {exercise.id for exercise in visible_exercises}
-    unavailable_ids = requested_ids - found_ids
+    unavailable_ids = set(requested_counts) - found_ids
+    unavailable_ids.update(
+        exercise.id
+        for exercise in visible_exercises
+        if exercise.archived_at is not None
+        and requested_counts[exercise.id] > original_counts[exercise.id]
+    )
 
     if unavailable_ids:
         raise UnavailableExercisesError(unavailable_ids)
@@ -74,11 +84,13 @@ async def get_workout_template(
     *,
     user_id: UUID,
     template_id: UUID,
+    for_update: bool = False,
 ) -> WorkoutTemplate:
     template = await workout_template_repository.get_workout_template_by_id(
         session,
         template_id=template_id,
         user_id=user_id,
+        for_update=for_update,
     )
 
     if template is None:
@@ -105,7 +117,7 @@ async def create_workout_template(
     data: WorkoutTemplateCreate,
 ) -> WorkoutTemplate:
     try:
-        await _validate_exercises_are_visible(
+        await _validate_template_exercises(
             session,
             user_id=user_id,
             exercises=data.exercises,
@@ -145,6 +157,7 @@ async def update_workout_template(
             session,
             user_id=user_id,
             template_id=template_id,
+            for_update=True,
         )
 
         name = data.name if data.name is not None else template.name
@@ -154,10 +167,13 @@ async def update_workout_template(
             else template.description
         )
         if data.exercises is not None:
-            await _validate_exercises_are_visible(
+            await _validate_template_exercises(
                 session,
                 user_id=user_id,
                 exercises=data.exercises,
+                previous_counts=Counter(
+                    item.exercise_id for item in template.exercises
+                ),
             )
 
             await workout_template_repository.replace_workout_template_exercises(
@@ -197,6 +213,7 @@ async def delete_workout_template(
             session,
             user_id=user_id,
             template_id=template_id,
+            for_update=True,
         )
 
         await workout_template_repository.delete_workout_template(

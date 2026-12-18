@@ -6,6 +6,7 @@ import pytest
 import pytest_asyncio
 from app.db.models import (
     Exercise,
+    ExerciseMuscleGroup,
     MuscleGroup,
     User,
     WorkoutTemplate,
@@ -19,6 +20,7 @@ from app.schemas.workout_template import (
     WorkoutTemplateSetCreate,
     WorkoutTemplateUpdate,
 )
+from app.services import exercise as exercise_service
 from app.services import workout_template as service
 from app.services.exceptions import (
     UnavailableExercisesError,
@@ -40,12 +42,16 @@ async def catalog(db_session: AsyncSession) -> dict[str, UUID]:
         )
         for name in ("owner", "other")
     ]
-    group = MuscleGroup(code="chest", names={"en": "Chest"})
+    group = MuscleGroup(code="chest", names={"en": "Chest"}, sort_order=0)
     exercises = [
-        Exercise(code="bench", names={"en": "Bench"}, muscle_groups=[group]),
-        Exercise(owner=users[0], names={"en": "Own"}, muscle_groups=[group]),
-        Exercise(owner=users[1], names={"en": "Private"}, muscle_groups=[group]),
+        Exercise(code="bench", names={"en": "Bench"}),
+        Exercise(owner=users[0], names={"en": "Own"}),
+        Exercise(owner=users[1], names={"en": "Private"}),
     ]
+    for exercise in exercises:
+        exercise.muscle_targets = [
+            ExerciseMuscleGroup(muscle_group=group, role="primary"),
+        ]
     db_session.add_all([*users, *exercises])
     await db_session.commit()
     return dict(
@@ -117,7 +123,7 @@ async def test_create_commits_ordered_serializable_template(
     assert response.name == "Push day"
     assert [item.position for item in response.exercises] == [0, 1]
     assert [item.position for item in response.exercises[0].sets] == [0, 1]
-    assert response.exercises[0].exercise.muscle_groups[0].code == "chest"
+    assert response.exercises[0].exercise.muscle_targets[0].code == "chest"
     assert response.exercises[0].sets[1].target_weight_kg == Decimal("42.50")
     stored = await service.get_workout_template(
         reader,
@@ -127,14 +133,20 @@ async def test_create_commits_ordered_serializable_template(
     assert WorkoutTemplateRead.model_validate(stored) == response
 
 
-@pytest.mark.parametrize("unavailable", ["foreign", "missing"])
+@pytest.mark.parametrize("unavailable", ["foreign", "missing", "archived"])
 @pytest.mark.asyncio
 async def test_create_rejects_unavailable_exercises_without_partial_writes(
     db_session: AsyncSession,
     catalog: dict[str, UUID],
     unavailable: str,
 ) -> None:
-    bad_id = catalog["foreign"] if unavailable == "foreign" else uuid4()
+    if unavailable == "archived":
+        bad_id = catalog["own"]
+        await exercise_service.archive_custom_exercise(
+            db_session, user_id=catalog["owner"], exercise_id=bad_id
+        )
+    else:
+        bad_id = catalog["foreign"] if unavailable == "foreign" else uuid4()
     with pytest.raises(UnavailableExercisesError) as error:
         await service.create_workout_template(
             db_session,
@@ -280,6 +292,101 @@ async def test_patch_unavailable_exercise_preserves_original_template(
         db_session, user_id=catalog["owner"], template_id=before.id
     )
     assert WorkoutTemplateRead.model_validate(stored) == before
+
+
+@pytest.mark.parametrize("remaining_occurrences", [0, 1, 2])
+@pytest.mark.asyncio
+async def test_patch_can_reorder_or_remove_archived_exercises(
+    db_session: AsyncSession,
+    reader: AsyncSession,
+    catalog: dict[str, UUID],
+    remaining_occurrences: int,
+) -> None:
+    owner_id = catalog["owner"]
+    archived_id = catalog["own"]
+    system_id = catalog["system"]
+    template = await service.create_workout_template(
+        db_session,
+        user_id=owner_id,
+        data=WorkoutTemplateCreate(
+            name="Push day",
+            exercises=[
+                exercise_data(archived_id, 0),
+                exercise_data(system_id, 1),
+                exercise_data(archived_id, 2),
+            ],
+        ),
+    )
+    await exercise_service.archive_custom_exercise(
+        db_session, user_id=owner_id, exercise_id=archived_id
+    )
+
+    expected_ids = [system_id, *([archived_id] * remaining_occurrences)]
+    await service.update_workout_template(
+        db_session,
+        user_id=owner_id,
+        template_id=template.id,
+        data=WorkoutTemplateUpdate(
+            exercises=[
+                exercise_data(exercise_id, position)
+                for position, exercise_id in enumerate(expected_ids)
+            ],
+        ),
+    )
+
+    stored = await service.get_workout_template(
+        reader, user_id=owner_id, template_id=template.id
+    )
+    assert [item.exercise_id for item in stored.exercises] == expected_ids
+
+
+@pytest.mark.parametrize("original_occurrences", [0, 1])
+@pytest.mark.asyncio
+async def test_patch_cannot_increase_archived_exercise_occurrences(
+    db_session: AsyncSession,
+    reader: AsyncSession,
+    catalog: dict[str, UUID],
+    original_occurrences: int,
+) -> None:
+    owner_id = catalog["owner"]
+    archived_id = catalog["own"]
+    original_ids = [catalog["system"], *([archived_id] * original_occurrences)]
+    template = await service.create_workout_template(
+        db_session,
+        user_id=owner_id,
+        data=WorkoutTemplateCreate(
+            name="Original",
+            exercises=[
+                exercise_data(exercise_id, position)
+                for position, exercise_id in enumerate(original_ids)
+            ],
+        ),
+    )
+    template_id = template.id
+    await exercise_service.archive_custom_exercise(
+        db_session, user_id=owner_id, exercise_id=archived_id
+    )
+
+    with pytest.raises(UnavailableExercisesError) as error:
+        await service.update_workout_template(
+            db_session,
+            user_id=owner_id,
+            template_id=template_id,
+            data=WorkoutTemplateUpdate(
+                name="Changed",
+                exercises=[
+                    exercise_data(exercise_id, position)
+                    for position, exercise_id in enumerate([*original_ids, archived_id])
+                ],
+            ),
+        )
+
+    assert error.value.exercise_ids == {archived_id}
+    stored = await service.get_workout_template(
+        reader, user_id=owner_id, template_id=template_id
+    )
+    assert stored.name == "Original"
+    assert [item.exercise_id for item in stored.exercises] == original_ids
 
 
 @pytest.mark.parametrize("operation", ["create", "update", "delete"])

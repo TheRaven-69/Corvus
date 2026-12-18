@@ -4,6 +4,7 @@ from decimal import Decimal
 import pytest
 from app.db.models import (
     Exercise,
+    ExerciseMuscleGroup,
     MuscleGroup,
     User,
     WorkoutTemplate,
@@ -26,15 +27,22 @@ def build_user(suffix: str) -> User:
 
 
 def build_system_exercise(code: str, name: str) -> Exercise:
+    parent = MuscleGroup(
+        code=f"{code}_group",
+        names={"en": "Main muscle group"},
+        sort_order=0,
+    )
     muscle_group = MuscleGroup(
         code=f"{code}_muscle",
         names={"en": "Target muscle"},
+        parent=parent,
+        sort_order=0,
     )
     return Exercise(
         owner_user_id=None,
         code=code,
         names={"en": name},
-        muscle_groups=[muscle_group],
+        muscle_targets=[ExerciseMuscleGroup(muscle_group=muscle_group, role="primary")],
     )
 
 
@@ -76,25 +84,69 @@ async def test_create_and_get_workout_template_loads_complete_owned_aggregate(
         exercises=[build_template_exercise(exercise)],
     )
     await db_session.commit()
+    template_id = template.id
+    owner_id = owner.id
+    other_user_id = other_user.id
+    db_session.expunge_all()
 
     loaded = await workout_template_repository.get_workout_template_by_id(
         db_session,
-        template_id=template.id,
-        user_id=owner.id,
+        template_id=template_id,
+        user_id=owner_id,
     )
     hidden_from_other_user = (
         await workout_template_repository.get_workout_template_by_id(
             db_session,
-            template_id=template.id,
-            user_id=other_user.id,
+            template_id=template_id,
+            user_id=other_user_id,
         )
     )
+    db_session.expunge_all()
 
     assert loaded is not None
     assert loaded.exercises[0].exercise.names["en"] == "Bench press"
-    assert loaded.exercises[0].exercise.muscle_groups[0].code == "bench_press_muscle"
+    target = loaded.exercises[0].exercise.muscle_targets[0]
+    assert target.role == "primary"
+    assert target.muscle_group.code == "bench_press_muscle"
+    assert target.muscle_group.parent is not None
+    assert target.muscle_group.parent.names == {"en": "Main muscle group"}
     assert loaded.exercises[0].sets[0].target_reps == 8
     assert hidden_from_other_user is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archived", [False, True])
+async def test_list_templates_loads_targets_and_parent_for_existing_exercises(
+    db_session: AsyncSession, archived: bool
+) -> None:
+    owner = build_user("owner")
+    exercise = build_system_exercise("bench_press", "Bench press")
+    if archived:
+        exercise.archived_at = datetime.now(UTC)
+    template = WorkoutTemplate(
+        user=owner,
+        name="Push day",
+        exercises=[build_template_exercise(exercise)],
+    )
+    db_session.add(template)
+    await db_session.commit()
+    owner_id = owner.id
+    db_session.expunge_all()
+
+    templates = await workout_template_repository.list_workout_templates(
+        db_session, user_id=owner_id
+    )
+    db_session.expunge_all()
+
+    assert len(templates) == 1
+    loaded = templates[0].exercises[0].exercise
+    assert (loaded.archived_at is not None) == archived
+    target = loaded.muscle_targets[0]
+    assert target.role == "primary"
+    assert target.muscle_group.code == "bench_press_muscle"
+    assert target.muscle_group.parent is not None
+    assert target.muscle_group.parent.code == "bench_press_group"
+    assert templates[0].exercises[0].sets[0].target_reps == 8
 
 
 @pytest.mark.asyncio

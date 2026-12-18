@@ -4,8 +4,8 @@ The Corvus backend is a FastAPI service responsible for authentication,
 authorization, persistence, and workout-domain business rules.
 
 The API implements registration, access/refresh-token authentication, an exercise
-catalog, and private workout templates with ordered exercises and planned sets.
-Workout sessions, history, and progress endpoints are not implemented yet.
+catalog with hierarchical muscle groups, private workout templates, workout
+sessions, history, duration statistics, and completed-workout muscle summaries.
 
 See [API.md](API.md) for request examples, validation, PATCH semantics, and errors.
 
@@ -20,17 +20,37 @@ See [API.md](API.md) for request examples, validation, PATCH semantics, and erro
 | `GET` | `/auth/me` | Return the authenticated user |
 | `POST` | `/auth/logout` | Revoke the current refresh session |
 | `GET` | `/muscle-groups` | Read the muscle-group catalog |
-| `GET` | `/exercises` | List system and own exercises |
+| `GET` | `/exercises` | List active system and own exercises |
 | `POST` | `/exercises` | Create a personal exercise |
+| `PATCH` | `/exercises/{exercise_id}` | Update an owned active exercise |
+| `POST` | `/exercises/{exercise_id}/copy` | Copy a system exercise |
+| `DELETE` | `/exercises/{exercise_id}` | Archive an owned exercise |
 | `GET` | `/workout-templates` | List own templates |
 | `POST` | `/workout-templates` | Create a template with exercises and sets |
 | `GET` | `/workout-templates/{template_id}` | Read an owned template |
 | `PATCH` | `/workout-templates/{template_id}` | Update an owned template |
 | `DELETE` | `/workout-templates/{template_id}` | Delete an owned template |
+| `POST` | `/workout-sessions` | Start a session from a template |
+| `GET` | `/workout-sessions` | List paginated workout history |
+| `GET` | `/workout-sessions/active` | Read the active workout |
+| `GET` | `/workout-sessions/stats` | Read completed-workout duration statistics |
+| `GET` | `/workout-sessions/{session_id}` | Read an owned session |
+| `PATCH` | `/workout-sessions/{session_id}` | Update workout notes |
+| `PATCH` | `/workout-sessions/{session_id}/sets/{set_id}` | Record or edit a set |
+| `DELETE` | `/workout-sessions/{session_id}/sets/{set_id}` | Delete an eligible set |
+| `POST` | `/workout-sessions/{session_id}/exercises` | Add a catalog exercise |
+| `PATCH` | `/workout-sessions/{session_id}/exercises/{exercise_id}` | Update exercise notes |
+| `DELETE` | `/workout-sessions/{session_id}/exercises/{exercise_id}` | Delete an eligible exercise |
+| `POST` | `/workout-sessions/{session_id}/exercises/{exercise_id}/sets` | Add a set |
+| `POST` | `/workout-sessions/{session_id}/exercises/{exercise_id}/replace` | Replace an eligible exercise |
+| `POST` | `/workout-sessions/{session_id}/exercises/reorder` | Reorder session exercises |
+| `POST` | `/workout-sessions/{session_id}/complete` | Complete a workout |
+| `POST` | `/workout-sessions/{session_id}/cancel` | Cancel a workout |
+| `GET` | `/workout-sessions/{session_id}/muscle-summary` | Count completed working sets by muscle group and role |
 
 OpenAPI documentation is available at `/docs` while the application is
 running; the generated schema is at `/openapi.json`. There is no `/api` prefix.
-All exercise, muscle-group, and template routes require a Bearer access token.
+All exercise, muscle-group, template, and workout-session routes require a Bearer access token.
 
 ## Structure
 
@@ -49,7 +69,7 @@ backend/
 └── tests/               API, service, schema, and database tests
 ```
 
-`app/api/router.py` collects the auth, exercise, and template routers.
+`app/api/router.py` collects the auth, exercise, template, and workout-session routers.
 `main.py` includes that router and defines `/health`. Services coordinate
 transactions; repositories perform database queries and flush changes.
 
@@ -161,11 +181,36 @@ Run the unit suite without requiring PostgreSQL:
 python scripts/run_unit_tests.py
 ```
 
-Run all configured tests:
+Check the muscle-group hierarchy and exercise-role migrations on isolated PostgreSQL:
 
 ```bash
-pytest
+python scripts/run_migration_tests.py
 ```
+
+This requires a running Docker daemon and a local `postgres:18` image. The runner
+creates a temporary container on a loopback port and removes it after the tests.
+It does not use the application database or `backend/.env` credentials. Tests
+cover the historical Alembic chain, upgrade/downgrade/repeated upgrade, seed
+identity preservation, PostgreSQL constraints, and refusal before data loss.
+
+Run the concurrent transaction tests on isolated PostgreSQL:
+
+```bash
+CORVUS_RUN_POSTGRES_MIGRATION_TESTS=1 python -m pytest -q \
+  tests/test_workout_template_locking_postgres.py \
+  tests/test_workout_session_locking_postgres.py
+```
+
+Run all configured tests, enabling the isolated PostgreSQL tests:
+
+```bash
+CORVUS_DATABASE_URL='sqlite+aiosqlite:///:memory:' \
+  CORVUS_RUN_POSTGRES_MIGRATION_TESTS=1 pytest -q
+```
+
+The completed exercise feature was verified with 939 passing tests. The
+database URL above keeps the ordinary test database and connection check in
+memory; the PostgreSQL fixtures create separate disposable databases.
 
 Run formatting and lint checks:
 
@@ -174,7 +219,19 @@ ruff check .
 ruff format --check .
 ```
 
+Check an initialized local PostgreSQL database:
+
+```bash
+alembic current
+alembic check
+```
+
+The exercise feature migration head is `db1bc1eed9ac`.
+
 Run these commands from `backend/` with the virtual environment activated.
-Tests use in-memory SQLite; they do not replace PostgreSQL migration checks.
+Unit tests use in-memory SQLite; they do not replace PostgreSQL migration checks.
 Template tests cover validation, ownership, nested persistence, PATCH,
 cascading deletion, and transaction rollback.
+Workout tests also cover selection of active exercises, historical snapshots,
+and the muscle-summary contract, including completed working sets, root-level
+counting, and archived exercise references.

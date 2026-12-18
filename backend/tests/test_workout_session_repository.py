@@ -29,7 +29,7 @@ async def test_create_session_persists_tree_only_when_caller_commits(
     exercises = [
         WorkoutSessionExercise(
             position=0,
-            exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+            exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
             sets=[WorkoutSessionSet(position=0, set_type="working", planned_reps=8)],
         )
     ]
@@ -84,7 +84,7 @@ async def test_create_session_invalid_child_rolls_back_entire_tree(
             exercises=[
                 WorkoutSessionExercise(
                     position=0,
-                    exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                    exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
                     sets=[
                         WorkoutSessionSet(
                             position=0, set_type="working", planned_reps=0
@@ -175,7 +175,7 @@ async def saved_workout(db_session: AsyncSession) -> tuple[UUID, UUID, UUID]:
         exercises=[
             WorkoutSessionExercise(
                 position=position,
-                exercise_snapshot={"names": {"en": name}, "muscle_groups": []},
+                exercise_snapshot={"names": {"en": name}, "muscle_targets": []},
                 sets=[
                     WorkoutSessionSet(
                         position=index, set_type="working", planned_reps=reps

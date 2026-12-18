@@ -24,23 +24,50 @@ and clears the cookie, returning 204.
 
 ## Exercise catalog
 
-`GET /muscle-groups` returns objects with `code` and localized `names`.
-`GET /exercises` returns system exercises and the current user's personal ones.
+`GET /muscle-groups` returns a flat catalog of 12 root groups and 38 regions.
+Each object has `code`, localized `names`, `parent_code` (null for roots), and
+`sort_order`. `GET /exercises` returns active system exercises and the current
+user's active personal exercises.
 Both require authentication. To create a personal exercise, POST to `/exercises`:
 
 ```json
 {
   "name": "Dumbbell bench press",
   "locale": "en",
-  "muscle_group_codes": ["chest", "triceps"]
+  "muscle_targets": [
+    {"code": "chest", "role": "primary"},
+    {"code": "triceps", "role": "secondary"}
+  ]
 }
 ```
 
 Use codes actually present in your database. Names are nonblank, trimmed, and
-limited to 120 characters. Locale is `en` or `uk`; provide 1–10 unique muscle-group
-codes. Unknown codes return 422. Success returns 201 and an exercise with `id`,
-nullable `code`, localized `names`, `muscle_groups`, `created_at`, and `updated_at`.
-There are no exercise edit/delete endpoints yet.
+limited to 120 characters. Locale is `en` or `uk`. Provide 1–50 unique targets,
+including at least one with `role: "primary"`. A root and its regions cannot be
+selected together. Unknown codes, duplicate codes, invalid roles, and invalid
+root/region combinations return 422. No owner ID is accepted.
+
+Success returns 201 and an `ExerciseRead` with `id`, nullable `code`, `names`,
+`muscle_targets`, `archived_at`, `created_at`, and `updated_at`. Each target
+includes `code`, `role`, localized `names`, `sort_order`, and `parent`. The parent
+is null for a root, or an object containing `code`, `names`, and `sort_order`.
+
+`PATCH /exercises/{exercise_id}` accepts `name` and `locale` together and/or
+`muscle_targets`. Updating names preserves the other locale. A supplied targets
+list replaces the entire previous list. Empty requests and explicit nulls
+return 422. Success returns the same exercise ID and the updated representation.
+
+`POST /exercises/{exercise_id}/copy` creates an independent personal exercise
+from a system exercise. Send an empty body or `{}` to copy all names and
+targets, or supply overrides using the PATCH shape. Success returns 201 and a
+new ID with `code: null` and `archived_at: null`. Copying a personal exercise
+returns 409.
+
+`DELETE /exercises/{exercise_id}` archives an owned exercise and returns 204.
+Repeating the request returns 204. Archived exercises are excluded from new
+selection but remain referenced by existing templates and sessions. Editing an
+archived exercise returns 409. Editing or archiving a system exercise returns
+403. Missing and foreign personal exercises return 404.
 
 ## Create a template
 
@@ -73,7 +100,8 @@ from `GET /exercises`:
 - Target weight is optional/null or a nonnegative decimal with at most 8 digits
   total and 2 decimal places. Null means no external-load target.
 - Description and exercise notes are optional/null strings.
-- Exercises must be system-owned or belong to the authenticated user.
+- Newly selected exercises must be active system exercises or active exercises
+  owned by the authenticated user.
 
 Ownership comes from the access token. No request-body user ID is required.
 Template, exercise, and set creation is one atomic transaction.
@@ -118,6 +146,9 @@ using the create input shape. Old template exercises/sets are deleted and new
 rows receive new IDs. This does not edit catalog exercises. Empty exercise/set
 lists are rejected. Replacement and metadata changes commit together; errors
 roll back the operation.
+An existing archived exercise may be retained, reordered, or removed in its
+template. Its number of occurrences cannot increase. A template containing
+archived exercises can still start a workout.
 
 ## DELETE and errors
 
@@ -143,6 +174,79 @@ multiple IDs are comma-separated. Foreign and missing exercises use the same
 error. Pydantic validation instead returns an array in `detail` with field
 locations and messages. Clients must handle both string and array forms.
 
+## Workout sessions and muscle summary
+
+Start a workout with `POST /workout-sessions` and a template ID:
+
+```json
+{"template_id": "11111111-1111-4111-8111-111111111111"}
+```
+
+The session copies the template exercises, sets, notes, and current exercise
+names and muscle targets into historical snapshots. These snapshots are used
+for history and summaries after later catalog edits or archiving. Exercise
+selection for adding or replacing a session exercise requires an active visible
+catalog exercise. An unavailable catalog ID returns 422; a missing or foreign
+session or session-exercise ID returns 404.
+
+Record an actual set with `PATCH /workout-sessions/{session_id}/sets/{set_id}`:
+
+```json
+{"actual_reps": 8, "actual_weight_kg": "42.50", "status": "completed"}
+```
+
+Complete the workout with `POST /workout-sessions/{session_id}/complete`. At
+least one set must be completed. Remaining pending sets become skipped.
+
+`GET /workout-sessions/{session_id}/muscle-summary` returns the summary of an
+owned completed session. Example for three working sets targeting the upper
+chest as primary and shoulders as secondary without specifying a region:
+
+```json
+{
+  "session_id": "11111111-1111-4111-8111-111111111111",
+  "total_working_sets": 3,
+  "groups": [
+    {
+      "code": "chest",
+      "names": {"en": "Chest", "uk": "Груди"},
+      "primary_sets": 3,
+      "secondary_sets": 0,
+      "unspecified_primary_sets": 0,
+      "unspecified_secondary_sets": 0,
+      "regions": [
+        {"code": "chest_upper", "names": {"en": "Upper chest", "uk": "Верх грудей"}, "primary_sets": 3, "secondary_sets": 0}
+      ]
+    },
+    {
+      "code": "shoulders",
+      "names": {"en": "Shoulders", "uk": "Плечі"},
+      "primary_sets": 0,
+      "secondary_sets": 3,
+      "unspecified_primary_sets": 0,
+      "unspecified_secondary_sets": 3,
+      "regions": []
+    }
+  ]
+}
+```
+
+Only completed working sets count. A set contributes once to each root group,
+with primary taking precedence over secondary within the same root. Every
+selected region retains its own role. Direct root targets count toward the
+corresponding `unspecified_*` subset of the root count. Groups and regions with
+zero contribution are omitted. Counts and display metadata come from session
+snapshots; a set may contribute to several groups.
+
+A completed workout with only completed warm-up sets returns 200 with
+`total_working_sets: 0` and `groups: []`. An owned active or cancelled session
+returns 409, a foreign or missing session returns 404, and missing or invalid
+authentication returns 401.
+
+Clients can use `primary_sets + 0.25 * secondary_sets` for visualization intensity
+and distinguish secondary-only participation. These counts describe the
+recorded workload attributed to muscle groups.
+
 ## Manual smoke test
 
 1. Register/login and authorize in `/docs`.
@@ -150,8 +254,12 @@ locations and messages. Clients must handle both string and array forms.
 3. Create a template with real exercise IDs, list it, and fetch it by ID.
 4. PATCH its name and verify other fields remain unchanged.
 5. Clear the description, then replace the exercises with a complete list.
-6. Delete the template; verify 204 and then 404 on GET.
+6. Start a session from the template, record a completed working set, and complete
+   the session. Read its muscle summary.
+7. Edit or archive the exercise, then verify the completed session's summary is
+   identical. An archived exercise disappears from the selectable catalog.
+8. Delete the template; verify 204 and then 404 on GET.
 
 Automated tests in `tests/test_workout_template_api.py` also cover invalid
-authentication, cross-user access, and rejected writes. Workout sessions,
-completed sets, history, and progress are not implemented yet.
+authentication, cross-user access, and rejected writes. Session API tests cover
+completed workouts, historical snapshot preservation, and muscle summaries.

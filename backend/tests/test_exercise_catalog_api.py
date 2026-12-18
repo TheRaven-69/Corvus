@@ -1,5 +1,7 @@
+from datetime import UTC, datetime
+
 import pytest
-from app.db.models import Exercise, MuscleGroup, User
+from app.db.models import Exercise, ExerciseMuscleGroup, MuscleGroup, User
 from app.services import auth as auth_service
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -63,7 +65,7 @@ async def test_get_exercises_returns_empty_catalog(
 
 
 @pytest.mark.asyncio
-async def test_get_exercises_returns_system_and_owned_exercises_only(
+async def test_get_exercises_returns_only_active_system_and_owned_exercises(
     api_client: AsyncClient,
     db_session: AsyncSession,
 ) -> None:
@@ -81,6 +83,10 @@ async def test_get_exercises_returns_system_and_owned_exercises_only(
     chest = MuscleGroup(
         code="chest",
         names={"en": "Chest", "uk": "Груди"},
+        sort_order=0,
+    )
+    upper = MuscleGroup(
+        code="chest_upper", names={"en": "Upper chest"}, parent=chest, sort_order=0
     )
     system_exercise = Exercise(
         code="barbell_bench_press",
@@ -88,41 +94,47 @@ async def test_get_exercises_returns_system_and_owned_exercises_only(
             "en": "Barbell bench press",
             "uk": "Жим штанги лежачи",
         },
-        muscle_groups=[chest],
+        muscle_targets=[ExerciseMuscleGroup(muscle_group=upper, role="primary")],
     )
     own_exercise = Exercise(
         owner=current_user,
         code=None,
         names={"uk": "Моя вправа"},
-        muscle_groups=[chest],
+        muscle_targets=[ExerciseMuscleGroup(muscle_group=chest, role="primary")],
     )
     other_users_exercise = Exercise(
         owner=other_user,
         code=None,
         names={"uk": "Чужа вправа"},
-        muscle_groups=[chest],
+        muscle_targets=[ExerciseMuscleGroup(muscle_group=chest, role="primary")],
+    )
+    archived_exercise = Exercise(
+        owner=current_user,
+        names={"uk": "Архівована вправа"},
+        archived_at=datetime.now(UTC),
     )
 
     db_session.add_all(
         [
             other_user,
-            chest,
             system_exercise,
             own_exercise,
             other_users_exercise,
+            archived_exercise,
         ]
     )
     await db_session.commit()
+    system_id, own_id = str(system_exercise.id), str(own_exercise.id)
+    db_session.expunge_all()
 
     response = await api_client.get("/exercises", headers=headers)
 
     assert response.status_code == 200
-    response_ids = {exercise["id"] for exercise in response.json()}
-    assert response_ids == {
-        str(system_exercise.id),
-        str(own_exercise.id),
-    }
-    assert str(other_users_exercise.id) not in response_ids
+    exercises = {exercise["id"]: exercise for exercise in response.json()}
+    assert set(exercises) == {system_id, own_id}
+    (target,) = exercises[system_id]["muscle_targets"]
+    assert target["role"] == "primary"
+    assert target["parent"]["code"] == "chest"
 
 
 @pytest.mark.parametrize(
@@ -131,22 +143,25 @@ async def test_get_exercises_returns_system_and_owned_exercises_only(
         {
             "name": "   ",
             "locale": "uk",
-            "muscle_group_codes": ["chest"],
+            "muscle_targets": [{"code": "chest", "role": "primary"}],
         },
         {
             "name": "Bench press",
             "locale": "de",
-            "muscle_group_codes": ["chest"],
+            "muscle_targets": [{"code": "chest", "role": "primary"}],
         },
         {
             "name": "Жим лежачи",
             "locale": "uk",
-            "muscle_group_codes": [],
+            "muscle_targets": [],
         },
         {
             "name": "Жим лежачи",
             "locale": "uk",
-            "muscle_group_codes": ["chest", "chest"],
+            "muscle_targets": [
+                {"code": "chest", "role": "primary"},
+                {"code": "chest", "role": "secondary"},
+            ],
         },
     ],
 )

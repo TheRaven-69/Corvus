@@ -41,7 +41,7 @@ async def context(db_session: AsyncSession):
                 WorkoutSessionExercise(
                     position=i,
                     exercise_id=catalog.id,
-                    exercise_snapshot={"names": {"en": "Squat"}, "muscle_groups": []},
+                    exercise_snapshot={"names": {"en": "Squat"}, "muscle_targets": []},
                     sets=[
                         WorkoutSessionSet(
                             position=0, set_type="working", planned_reps=8

@@ -7,6 +7,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Integer,
     String,
     Uuid,
     func,
@@ -23,6 +24,16 @@ if TYPE_CHECKING:
 
 class MuscleGroup(Base):
     __tablename__ = "muscle_groups"
+    __table_args__ = (
+        CheckConstraint(
+            "parent_code IS NULL OR parent_code <> code",
+            name="parent_is_not_self",
+        ),
+        CheckConstraint(
+            "sort_order >= 0",
+            name="sort_order_non_negative",
+        ),
+    )
 
     code: Mapped[str] = mapped_column(
         String(40),
@@ -32,9 +43,22 @@ class MuscleGroup(Base):
         JSON().with_variant(JSONB, "postgresql"),
         nullable=False,
     )
-    exercises: Mapped[list["Exercise"]] = relationship(
-        secondary="exercise_muscle_groups",
-        back_populates="muscle_groups",
+    parent_code: Mapped[str | None] = mapped_column(
+        String(40),
+        ForeignKey("muscle_groups.code", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    sort_order: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+    )
+    parent: Mapped["MuscleGroup | None"] = relationship(
+        remote_side="MuscleGroup.code",
+    )
+    exercise_targets: Mapped[list["ExerciseMuscleGroup"]] = relationship(
+        back_populates="muscle_group",
+        passive_deletes="all",
     )
 
 
@@ -68,10 +92,15 @@ class Exercise(Base):
         JSON().with_variant(JSONB, "postgresql"),
         nullable=False,
     )
-    muscle_groups: Mapped[list[MuscleGroup]] = relationship(
-        secondary="exercise_muscle_groups",
-        back_populates="exercises",
+    muscle_targets: Mapped[list["ExerciseMuscleGroup"]] = relationship(
+        back_populates="exercise",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
         lazy="selectin",
+    )
+    archived_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -94,6 +123,12 @@ class Exercise(Base):
 
 class ExerciseMuscleGroup(Base):
     __tablename__ = "exercise_muscle_groups"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('primary', 'secondary')",
+            name="role_allowed",
+        ),
+    )
 
     exercise_id: Mapped[UUID] = mapped_column(
         Uuid,
@@ -104,4 +139,15 @@ class ExerciseMuscleGroup(Base):
         String(40),
         ForeignKey("muscle_groups.code", ondelete="RESTRICT"),
         primary_key=True,
+    )
+    role: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+    exercise: Mapped["Exercise"] = relationship(
+        back_populates="muscle_targets",
+    )
+    muscle_group: Mapped["MuscleGroup"] = relationship(
+        back_populates="exercise_targets",
+        lazy="selectin",
     )
